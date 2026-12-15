@@ -221,7 +221,7 @@ def scrape_catalog(postcode: str, limit: int | None, page) -> list[dict]:
     scraper = ReweCatalogScraper(delay=0.35, browser_enabled=False)
     products_by_id: dict[str, dict] = {}
     scraper._set_delivery_location(page, postcode)
-    for category_url in REWE_CATEGORY_URLS:
+    for category_index, category_url in enumerate(REWE_CATEGORY_URLS):
         category = category_url.rstrip("/").split("/")[-1] or "bonus"
         print(f"\\n[CATALOG] {category}")
         category_rows: list[dict] = []
@@ -240,6 +240,14 @@ def scrape_catalog(postcode: str, limit: int | None, page) -> list[dict]:
                 print("[CATALOG WARNING] No se encontraron productos en esta categoría.")
         except Exception as exc:
             print(f"[CATALOG ERROR] {category}: {str(exc)[:300]}")
+        if limit:
+            # Spread a small validation sample across category URLs instead of
+            # taking every test product from the first (generic bonus) listing.
+            remaining_categories = len(REWE_CATEGORY_URLS) - category_index
+            remaining_slots = max(0, limit - len(products_by_id))
+            quota = max(1, (remaining_slots + remaining_categories - 1) // remaining_categories)
+            category_rows = category_rows[:quota]
+
         for row in category_rows:
             row["source_category"] = category
             row["source_categories"] = [category]
