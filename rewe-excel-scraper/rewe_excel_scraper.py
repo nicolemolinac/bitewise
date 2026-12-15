@@ -246,7 +246,7 @@ def scrape_catalog(postcode: str, limit: int | None, page) -> list[dict]:
 
 def scrape_product_details(products: list[dict], page) -> list[dict]:
     enriched = []
-            for index, product in enumerate(products, start=1):
+    for index, product in enumerate(products, start=1):
                 row = dict(product)
                 url = row.get("product_url")
                 row.update({
