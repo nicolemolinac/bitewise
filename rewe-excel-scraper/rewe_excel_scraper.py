@@ -40,6 +40,8 @@ DATA_DICTIONARY = {
     "max_order_quantity": "Maximum order quantity shown on the product page.",
     "detail_panels_found": "Count of interactive product information panels successfully extracted.",
     "detail_panels_expected": "Number of expected product information panels.",
+    "detail_missing_panels": "Names of required panels not extracted; non-empty means incomplete detail data.",
+    "product_information": "Text from the initially expanded product information panel.",
     "product_name": "Visible product title from the category listing.",
     "brand": "Brand, when provided by REWE.",
     "category": "Product category from the final breadcrumb item when available.",
@@ -264,112 +266,162 @@ SECTION_LABELS = {
 }
 
 
+def _panel_text_for_trigger(trigger, page) -> str | None:
+    """Read the content associated with a trigger without toggling an already-open panel."""
+    try:
+        controls = trigger.get_attribute("aria-controls")
+        trigger_id = trigger.get_attribute("id")
+        if controls:
+            panel = page.locator("#" + controls)
+            if panel.count() and panel.is_visible():
+                value = clean(panel.inner_text(timeout=1200))
+                if value:
+                    return value[:32700]
+        if trigger_id:
+            for selector in (f'[aria-labelledby="{trigger_id}"]', f'[data-labelledby="{trigger_id}"]'):
+                panel = page.locator(selector)
+                if panel.count() and panel.first.is_visible():
+                    value = clean(panel.first.inner_text(timeout=1200))
+                    if value:
+                        return value[:32700]
+        value = trigger.evaluate("""el => {
+            const visible = n => n && n.getClientRects().length && getComputedStyle(n).visibility !== 'hidden';
+            const id = el.getAttribute('aria-controls');
+            if (id) {
+                const p = document.getElementById(id);
+                if (visible(p)) return p.innerText;
+            }
+            const details = el.closest('details');
+            if (details && details.open) return details.innerText;
+            let n = el.parentElement;
+            for (let i = 0; n && i < 4; i++, n = n.parentElement) {
+                const p = n.querySelector('[role="tabpanel"], [data-state="open"], [aria-hidden="false"]');
+                if (visible(p) && p.innerText.trim().length > el.innerText.trim().length) return p.innerText;
+            }
+            const sibling = el.nextElementSibling;
+            if (visible(sibling)) return sibling.innerText;
+            return '';
+        }""")
+        value = clean(value)
+        return value[:32700] if value else None
+    except Exception:
+        return None
+
+
+def _trigger_is_open(trigger) -> bool:
+    try:
+        expanded = (trigger.get_attribute("aria-expanded") or "").lower()
+        selected = (trigger.get_attribute("aria-selected") or "").lower()
+        state = (trigger.get_attribute("data-state") or "").lower()
+        cls = (trigger.get_attribute("class") or "").lower()
+        return expanded == "true" or selected == "true" or state == "open" or any(
+            token in cls.split() for token in ("active", "selected", "is-active")
+        )
+    except Exception:
+        return False
+
+
 def click_and_read_section(page, patterns: list[str]) -> str | None:
-    """Open one named tab and read its linked panel, avoiding global page text."""
+    """Read an already-open tab first; only click closed triggers, then read their own panel."""
     selectors = ['[role="tab"]', '[role="button"]', 'button', 'a', 'summary', '[aria-expanded]']
+    candidates = []
     for pattern in patterns:
         regex = re.compile(pattern, re.I)
-        candidates = []
         for selector in selectors:
             try:
                 loc = page.locator(selector).filter(has_text=regex)
-                for i in range(min(loc.count(), 6)):
+                for i in range(min(loc.count(), 8)):
                     candidates.append(loc.nth(i))
             except Exception:
                 pass
         try:
             loc = page.get_by_text(regex, exact=True)
-            for i in range(min(loc.count(), 6)):
+            for i in range(min(loc.count(), 8)):
                 candidates.append(loc.nth(i))
         except Exception:
             pass
 
-        for trigger in candidates:
+    # De-duplicate locators by their rendered text and prioritize the currently open one.
+    seen = set()
+    unique = []
+    for trigger in candidates:
+        try:
+            if not trigger.is_visible():
+                continue
+            label = clean(trigger.inner_text(timeout=500)) or ""
+            if not label or len(label) > 120 or not any(re.search(p, label, re.I) for p in patterns):
+                continue
+            key = (label.lower(), trigger.get_attribute("id"), trigger.get_attribute("aria-controls"))
+            if key not in seen:
+                seen.add(key)
+                unique.append((trigger, label))
+        except Exception:
+            continue
+
+    for trigger, label in sorted(unique, key=lambda item: not _trigger_is_open(item[0])):
+        # Critical: the first panel on REWE product pages may already be expanded.
+        # Read it as-is; clicking it would close it and make its data disappear.
+        if _trigger_is_open(trigger):
+            value = _panel_text_for_trigger(trigger, page)
+            if value and value.lower() != label.lower():
+                return value
+        else:
             try:
-                if not trigger.is_visible():
-                    continue
-                label = clean(trigger.inner_text(timeout=500)) or ""
-                if len(label) > 100 or not regex.search(label):
-                    continue
-                controls = trigger.get_attribute("aria-controls")
-                trigger_id = trigger.get_attribute("id")
                 trigger.click(timeout=2500)
-                page.wait_for_timeout(300)
-
-                if controls:
-                    try:
-                        panel = page.locator("#" + controls)
-                        if panel.count() and panel.is_visible():
-                            value = clean(panel.inner_text(timeout=1200))
-                            if value and value.lower() != label.lower():
-                                return value[:32700]
-                    except Exception:
-                        pass
-
-                # Select only a visible panel; do not fall back to the full page or broad card.
-                for selector in ('[role="tabpanel"]:visible', '[data-state="open"]:visible',
-                                 '[aria-hidden="false"][id]:visible'):
-                    try:
-                        panels = page.locator(selector)
-                        for i in range(panels.count()):
-                            panel = panels.nth(i)
-                            owner = panel.get_attribute("aria-labelledby")
-                            value = clean(panel.inner_text(timeout=800))
-                            if value and value.lower() != label.lower() and (
-                                not trigger_id or owner == trigger_id or selector.startswith('[role="tabpanel"]')
-                            ):
-                                return value[:32700]
-                    except Exception:
-                        pass
-
-                value = trigger.evaluate("""el => {
-                    if (el.tagName.toLowerCase() === 'summary') {
-                        const d = el.closest('details');
-                        return d && d.open ? d.innerText : '';
-                    }
-                    const id = el.getAttribute('aria-controls');
-                    if (id) {
-                        const p = document.getElementById(id);
-                        if (p && p.getClientRects().length) return p.innerText;
-                    }
-                    const n = el.nextElementSibling;
-                    return n && n.getClientRects().length ? n.innerText : '';
-                }""")
-                value = clean(value)
-                if value and value.lower() != label.lower() and len(value) < 32700:
-                    return value
+                page.wait_for_timeout(250)
             except Exception:
                 continue
+            value = _panel_text_for_trigger(trigger, page)
+            if value and value.lower() != label.lower():
+                return value
     return None
 
 
 def read_product_sections(page) -> dict:
-    """Read REWE's common product-page tabs, including nested ingredients/allergen cards."""
+    """Read REWE's product tabs in UI order, preserving the initially expanded panel."""
     result = {}
-    # Top-level sections and nested mini-cards share the same page URL.
-    for field in ("nutrition", "ingredients", "allergens", "storage_instructions",
-                  "article_details", "contact"):
-        result[field] = click_and_read_section(page, SECTION_LABELS[field])
+    # Capture the default-open product information panel before touching any other tab.
+    result["product_information"] = click_and_read_section(
+        page, [r"^Produktinformationen$", r"^Produktinformation$", r"^Produktdetails$"]
+    )
 
-    # Some REWE layouts put Zutaten and Allergene inside the combined parent tab.
+    # REWE's allergens card can sit beside the product information card, not inside
+    # the ingredients card. Read it explicitly before moving through the remaining tabs.
+    result["allergens"] = click_and_read_section(page, [r"^Allergene$", r"^Allergenhinweise$"])
+    result["nutrition"] = click_and_read_section(page, [r"^Nährwerte$"])
+    result["ingredients"] = click_and_read_section(page, [r"^Zutaten$"])
+    result["storage_instructions"] = click_and_read_section(
+        page, [r"^Hinweise$", r"^Aufbewahrung$", r"^Aufbewahrungshinweise$"]
+    )
+    result["article_details"] = click_and_read_section(page, [r"^Artikeldetails$"])
+    result["contact"] = click_and_read_section(page, [r"^Kontakt$"])
+
+    # Some layouts group ingredients and allergens under one parent card.
     if not result.get("ingredients") or not result.get("allergens"):
         click_and_read_section(page, [r"^Zutaten\s*&\s*Allergene$", r"^Zutaten und Allergene$"])
         if not result.get("ingredients"):
             result["ingredients"] = click_and_read_section(page, [r"^Zutaten$"])
         if not result.get("allergens"):
-            result["allergens"] = click_and_read_section(page, [r"^Allergene$"])
+            result["allergens"] = click_and_read_section(page, [r"^Allergene$", r"^Allergenhinweise$"])
 
-    # Hinweise may contain multiple collapsible entries. Capture the opened panel
-    # and keep the original text as a separate field rather than mixing it into ingredients.
-    if result.get("storage_instructions"):
-        hints = result["storage_instructions"]
-        result["storage_instructions"] = hints
-        prep = re.search(r"(?:Zubereitung|Verwendung|Anwendung)\s*:?\s*(.+?)(?=(?:Aufbewahrung|Lagerung|Herkunft)\s*:|$)", hints, re.I)
-        result["preparation_instructions"] = clean(prep.group(1)) if prep else None
-    else:
-        result["preparation_instructions"] = click_and_read_section(page, [r"^Zubereitung$", r"^Verwendung$"])
+    hints_text = result.get("storage_instructions") or ""
+    prep = re.search(
+        r"(?:Zubereitung|Verwendung|Anwendung)\s*:?\s*(.+?)(?=(?:Aufbewahrung|Lagerung|Herkunft|Information)\s*:|$)",
+        hints_text, re.I
+    )
+    result["preparation_instructions"] = clean(prep.group(1)) if prep else None
 
-    # Prefer the product breadcrumb. REWE templates do not always label it as "Breadcrumb".
+    # Preserve the full text of the first-open product information card, and use it
+    # only as a fallback for fields explicitly labelled within that card.
+    info = result.get("product_information") or ""
+    if info:
+        if not result.get("ingredients"):
+            m = re.search(r"Zutaten\s*:?\s*(.+?)(?=(?:Allergene|Nährwerte|Hinweise|Artikeldetails|Kontakt)\s*:|$)", info, re.I)
+            result["ingredients"] = clean(m.group(1)) if m else None
+        if not result.get("allergens"):
+            m = re.search(r"(?:Allergene|Allergenhinweise)\s*:?\s*(.+?)(?=(?:Zutaten|Nährwerte|Hinweise|Artikeldetails|Kontakt)\s*:|$)", info, re.I)
+            result["allergens"] = clean(m.group(1)) if m else None
+
     result["breadcrumb_category"] = None
     breadcrumb_selectors = [
         'nav[aria-label*="Breadcrumb" i] a',
@@ -389,7 +441,6 @@ def read_product_sections(page) -> dict:
         except Exception:
             continue
     return result
-
 
 def extract_price_signals(page) -> dict:
     """Separate shelf price from unit price; never label €/kg as the package selling price."""
@@ -466,7 +517,7 @@ def scrape_product_details(products: list[dict], page) -> list[dict]:
             "current_price_eur": None, "price_per_kg_or_liter": None,
             "price_unit": None, "promotion_end_date": None,
             "product_detail_text": None, "detail_status": "no_url",
-            "detail_error": None,
+            "detail_error": None, "detail_missing_panels": None,
         })
         if not url:
             enriched.append(row)
@@ -540,9 +591,11 @@ def scrape_product_details(products: list[dict], page) -> list[dict]:
             required_panels = ("nutrition", "ingredients", "allergens",
                                "storage_instructions", "article_details", "contact")
             found = sum(bool(row.get(k)) for k in required_panels)
-            row["detail_status"] = "success" if found >= 4 else "partial"
+            row["detail_status"] = "success" if found == len(required_panels) else "partial"
             row["detail_panels_found"] = found
             row["detail_panels_expected"] = len(required_panels)
+            missing = [k for k in required_panels if not row.get(k)]
+            row["detail_missing_panels"] = ", ".join(missing) if missing else None
         except Exception as exc:
             row["detail_status"] = "error"
             row["detail_error"] = str(exc)[:1000]
@@ -578,7 +631,7 @@ def export_excel(products: list[dict]) -> None:
                 "description", "ingredients", "nutrition", "allergens",
                 "storage_instructions", "preparation_instructions", "article_details", "contact",
                 "country_of_origin", "manufacturer", "net_quantity",
-                "product_detail_text", "detail_status", "detail_error", "detail_panels_found", "detail_panels_expected",
+                "product_detail_text", "detail_status", "detail_error", "detail_panels_found", "detail_panels_expected", "detail_missing_panels",
             )},
         })
     df = pd.DataFrame(rows)
@@ -590,7 +643,9 @@ def export_excel(products: list[dict]) -> None:
              detail_errors=("detail_status", lambda x: int((x == "error").sum())))
         .reset_index()
     ) if not df.empty else pd.DataFrame(columns=["category", "products", "with_price", "with_detail", "detail_errors"])
-    qa_df = df[["product_id", "product_name", "category", "product_url", "detail_status", "detail_error"]].copy() if not df.empty else pd.DataFrame()
+    qa_columns = ["product_id", "product_name", "category", "product_url", "detail_status",
+                  "detail_panels_found", "detail_panels_expected", "detail_missing_panels", "detail_error"]
+    qa_df = df[[c for c in qa_columns if c in df.columns]].copy() if not df.empty else pd.DataFrame()
     dictionary_df = pd.DataFrame(
         [{"column": key, "description": value} for key, value in DATA_DICTIONARY.items()]
     )
