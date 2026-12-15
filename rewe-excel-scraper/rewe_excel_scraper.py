@@ -498,7 +498,7 @@ def _extract_country_of_origin(article_text: str | None, hints_text: str | None 
         return None
     value = clean(match.group(1)) or ""
     if "EU-/Nicht-EU-Landwirtschaft".casefold() not in value.casefold():
-        value = re.sub(r"\\s+Landwirtschaft$", "", value, flags=re.I)
+        value = re.sub(r"\s+Landwirtschaft$", "", value, flags=re.I)
     return value or None
 
 
