@@ -363,6 +363,16 @@ def _parse_ingredients_and_allergens(raw: str | None) -> tuple[str | None, str |
 def read_product_sections(page) -> dict:
     """Extract the actual REWE sections, preserving the original panel text."""
     result = {}
+    initial_text = _main_text(page)
+    initial_lines = [line.strip() for line in initial_text.splitlines() if line.strip()]
+    article_number = re.search(r"Artikelnummer\\s*:?\\s*([A-Za-z0-9-]+)", initial_text, re.I)
+    result["product_information"] = f"Artikelnummer {article_number.group(1)}" if article_number else None
+    # The short subtitle beneath the product title is part of Produktbeschreibung.
+    if len(initial_lines) >= 2:
+        subtitle = initial_lines[1]
+        if subtitle.lower() not in {"produktbeschreibung", "marke"} and not re.match(r"Artikelnummer", subtitle, re.I):
+            result["description"] = subtitle[:3000]
+
     # Nährwerte is expanded by default; read it before clicking anything else.
     result["nutrition"] = _read_rewe_tab(page, "Nährwerte", click=False)
 
@@ -374,11 +384,6 @@ def read_product_sections(page) -> dict:
     result["storage_instructions"] = _read_rewe_tab(page, "Hinweise", click=True)
     result["article_details"] = _read_rewe_tab(page, "Artikeldetails", click=True)
     result["contact"] = _read_rewe_tab(page, "Kontakt", click=True)
-
-    try:
-        result["product_information"] = clean(_main_text(page)[:1800])
-    except Exception:
-        result["product_information"] = None
 
     result["nutrition_format"] = "text_or_table" if result.get("nutrition") else None
     try:
