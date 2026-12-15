@@ -399,6 +399,12 @@ def scrape_product_details(products: list[dict], page) -> list[dict]:
 
             html = page.content()
             details = extract_detail(html)
+            # Do not use global page-text heuristics for fields that REWE exposes in tabs:
+            # that was the source of the duplicated/mixed values in the first Excel export.
+            for field in ("ingredients", "nutrition", "allergens", "storage_instructions",
+                          "preparation_instructions", "manufacturer"):
+                details[field] = None
+            details["product_detail_text"] = None
             interactive = read_product_sections(page)
             prices = extract_price_signals(page)
 
