@@ -369,9 +369,28 @@ def _click_rewe_section(page, label: str):
                 except Exception:
                     pass
 
-            # Some REWE layouts render the active accordion content without ARIA.
-            # Return the current main text; caller extracts the section after its heading.
-            return clean(page.locator("main").inner_text(timeout=2500)) or "", True
+            # Non-ARIA accordion layouts often place the panel beside the clicked control.
+            # Inspect nearby siblings, but never return the entire page (which polluted every field).
+            try:
+                nearby = locator.evaluate("""el => {
+                    let node = el;
+                    for (let depth = 0; depth < 4 && node; depth++, node = node.parentElement) {
+                        const siblings = [];
+                        let next = node.nextElementSibling;
+                        for (let i = 0; next && i < 3; i++, next = next.nextElementSibling) {
+                            const value = (next.innerText || '').trim();
+                            if (value.length > 10) siblings.push(value);
+                        }
+                        if (siblings.length) return siblings.join('\\n');
+                    }
+                    return '';
+                }""")
+                nearby = clean(nearby)
+                if nearby:
+                    return nearby, True
+            except Exception:
+                pass
+            return None, True
         except Exception:
             continue
     return None, False
