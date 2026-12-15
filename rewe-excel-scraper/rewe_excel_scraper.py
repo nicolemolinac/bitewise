@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 import time
@@ -25,6 +26,7 @@ from app.rewe.scraper import (  # noqa: E402
 
 OUTPUT = Path(__file__).resolve().parent / "output" / "REWE_FULL_PRODUCT_CATALOG.xlsx"
 BROWSER_PROFILE = Path(__file__).resolve().parent / ".browser_profile"
+os.environ["REWE_BROWSER_PROFILE"] = str(BROWSER_PROFILE)
 DETAIL_DELAY_SECONDS = 0.45
 
 DATA_DICTIONARY = {
@@ -174,6 +176,39 @@ def extract_detail(html: str) -> dict:
     return details
 
 
+def login_before_scraping() -> None:
+    """Open REWE once and wait for the user to finish login before any scraping."""
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError as exc:
+        raise RuntimeError("Playwright is required. Install requirements and run playwright install chromium.") from exc
+
+    with sync_playwright() as pw:
+        executable = _find_chrome_for_testing(pw)
+        if not executable:
+            raise RuntimeError("Chrome for Testing was not found. Run: python3 -m playwright install chromium")
+        BROWSER_PROFILE.mkdir(parents=True, exist_ok=True)
+        context = pw.chromium.launch_persistent_context(
+            user_data_dir=str(BROWSER_PROFILE),
+            executable_path=executable,
+            headless=False,
+            locale="de-DE",
+            args=["--no-first-run", "--no-default-browser-check", "--no-sandbox",
+                  "--disable-dev-shm-usage", "--disable-gpu",
+                  "--disable-blink-features=AutomationControlled",
+                  "--password-store=basic", "--use-mock-keychain"],
+        )
+        try:
+            page = context.pages[0] if context.pages else context.new_page()
+            page.goto("https://www.rewe.de/", wait_until="domcontentloaded", timeout=60000)
+            print("\\n[LOGIN] Primero inicia sesión en REWE en la ventana abierta.")
+            print("[LOGIN] Completa el código de verificación y configura tu código postal/dirección.")
+            print("[LOGIN] No se abrirán categorías ni productos hasta que confirmes aquí.")
+            input("[LOGIN] Cuando veas tu cuenta iniciada, vuelve aquí y pulsa ENTER: ")
+        finally:
+            context.close()
+
+
 def scrape_catalog(postcode: str, limit: int | None) -> list[dict]:
     scraper = ReweCatalogScraper(delay=0.35, browser_enabled=True)
     products_by_id: dict[str, dict] = {}
@@ -238,11 +273,6 @@ def scrape_product_details(products: list[dict]) -> list[dict]:
                       "--password-store=basic", "--use-mock-keychain"],
             )
             page = context.pages[0] if context.pages else context.new_page()
-            page.goto("https://www.rewe.de/", wait_until="domcontentloaded", timeout=45000)
-            print("\\n[LOGIN] Se abrió REWE en una sesión persistente.")
-            print("[LOGIN] Inicia sesión y configura tu dirección/código postal en esta ventana.")
-            print("[LOGIN] Cuando termines, vuelve a esta Terminal y pulsa ENTER para empezar el scraping.")
-            input("[LOGIN] Esperando tu confirmación: ")
 
             for index, product in enumerate(products, start=1):
                 row = dict(product)
@@ -361,6 +391,7 @@ def main():
     parser.add_argument("--limit", type=int, default=None, help="Limit products for a test run; omit for full catalog.")
     args = parser.parse_args()
 
+    login_before_scraping()
     products = scrape_catalog(args.postcode, args.limit)
     if not products:
         raise SystemExit("No REWE products were collected. Check REWE delivery location / browser session.")
