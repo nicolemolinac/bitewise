@@ -19,10 +19,30 @@ BACKEND = ROOT / "backend"
 sys.path.insert(0, str(BACKEND))
 
 from app.rewe.scraper import (  # noqa: E402
-    REWE_CATEGORY_URLS,
     ReweCatalogScraper,
     _find_chrome_for_testing,
 )
+
+# Initial full-catalog sources supplied by the user. The REWE master listing
+# (/shop/productList) is intentionally excluded from this first extraction.
+REWE_CATEGORY_URLS = [
+    "https://www.rewe.de/shop/c/obst-gemuese/",
+    "https://www.rewe.de/shop/c/fleisch-wurst-fisch/",
+    "https://www.rewe.de/shop/c/kaese-eier-molkerei/",
+    "https://www.rewe.de/shop/c/tiefkuehlkost/",
+    "https://www.rewe.de/shop/c/backwaren-cerealien-aufstriche/",
+    "https://www.rewe.de/shop/c/kochen-backen/",
+    "https://www.rewe.de/shop/c/oele-sossen-gewuerze/",
+    "https://www.rewe.de/shop/c/fertiggerichte-konserven/",
+    "https://www.rewe.de/shop/c/suesses-salziges/",
+    "https://www.rewe.de/shop/c/kaffee-tee-kakao/",
+    "https://www.rewe.de/shop/c/getraenke-genussmittel/",
+    "https://www.rewe.de/shop/c/drogerie-gesundheit/",
+    "https://www.rewe.de/shop/c/baby-kind/",
+    "https://www.rewe.de/shop/c/tierbedarf/",
+    "https://www.rewe.de/shop/c/kueche-haushalt/",
+    "https://www.rewe.de/shop/c/haus-freizeit/",
+]
 
 OUTPUT = Path(__file__).resolve().parent / "output" / "REWE_FULL_PRODUCT_CATALOG.xlsx"
 BROWSER_PROFILE = Path(__file__).resolve().parent / ".browser_profile"
@@ -223,14 +243,26 @@ def open_rewe_session(pw):
 
 
 def scrape_catalog(postcode: str, limit: int | None, page) -> list[dict]:
-    """Collect category pages using the already-authenticated browser page."""
+    """Collect all category pages; in test mode sample across categories."""
     scraper = ReweCatalogScraper(delay=0.35, browser_enabled=False)
     products_by_id: dict[str, dict] = {}
     scraper._set_delivery_location(page, postcode)
+
+    total_categories = len(REWE_CATEGORY_URLS)
+    print(f"[CATALOG] Configured category sources: {total_categories}")
+
     for category_index, category_url in enumerate(REWE_CATEGORY_URLS):
-        category = category_url.rstrip("/").split("/")[-1] or "bonus"
+        category = category_url.rstrip("/").split("/")[-1]
         print(f"\\n[CATALOG] {category}")
-        category_rows: list[dict] = []
+
+        # Distribute a 20-product test across the category sources rather than
+        # taking the first 20 products from the first category.
+        category_target = None
+        if limit:
+            remaining_categories = max(1, total_categories - category_index)
+            remaining_slots = max(0, limit - len(products_by_id))
+            category_target = max(1, (remaining_slots + remaining_categories - 1) // remaining_categories)
+
         try:
             by_id = {}
             for page_url, html in scraper._browser_category_pages(page, category_url):
@@ -242,6 +274,7 @@ def scrape_catalog(postcode: str, limit: int | None, page) -> list[dict]:
                 })
                 extracted_page = scraper.extract(html, page_url, category)
                 print(f"[CATALOG PAGE] {page_url} | product links: {product_link_count} | extracted: {len(extracted_page)}")
+
                 for product in extracted_page:
                     current = by_id.get(product["external_id"])
                     if current is None or (
@@ -249,17 +282,21 @@ def scrape_catalog(postcode: str, limit: int | None, page) -> list[dict]:
                         or (current.get("price") is None and product.get("price") is not None)
                     ):
                         by_id[product["external_id"]] = product
+
+                # In test mode, only collect enough products from this category
+                # to meet its allocated share. Full mode still traverses every page.
+                if category_target and len(by_id) >= category_target:
+                    break
+
             category_rows = list(by_id.values())
             if not category_rows:
                 print("[CATALOG WARNING] No se encontraron productos en esta categoría.")
         except Exception as exc:
             print(f"[CATALOG ERROR] {category}: {str(exc)[:300]}")
-        if limit:
-            # Test mode: take as many products as needed from the current category,
-            # prioritizing the first configured source (bonus), then stop as soon
-            # as the requested number of unique products has been collected.
-            remaining_slots = max(0, limit - len(products_by_id))
-            category_rows = category_rows[:remaining_slots]
+            category_rows = []
+
+        if category_target:
+            category_rows = category_rows[:category_target]
 
         for row in category_rows:
             row["source_category"] = category
@@ -275,17 +312,16 @@ def scrape_catalog(postcode: str, limit: int | None, page) -> list[dict]:
                 for field, value in row.items():
                     if previous.get(field) in (None, "", "unknown") and value not in (None, ""):
                         previous[field] = value
-        print(f"[CATALOG] Products in category: {len(category_rows)}; unique total: {len(products_by_id)}")
-        if limit and len(products_by_id) < limit and category_index == 0:
-            print("[CATALOG DEBUG] The first source category did not provide enough unique products; checking the next category only to fill the remaining test slots.")
+
+        print(f"[CATALOG] Selected from category: {len(category_rows)}; unique total: {len(products_by_id)}")
         if limit and len(products_by_id) >= limit:
             break
+
     products = list(products_by_id.values())
     if limit:
         products = products[:limit]
     print(f"\\n[CATALOG] Unique products collected: {len(products)}")
     return products
-
 
 
 REWE_TAB_LABELS = [
