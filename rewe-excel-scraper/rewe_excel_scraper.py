@@ -409,6 +409,7 @@ def _parse_ingredients_and_allergens(raw: str | None) -> tuple[str | None, str |
     if explicit:
         allergen_parts.append(clean(explicit.group(1)) or "")
         text = text[:explicit.start()] + " " + text[explicit.end():]
+        text = re.sub(r"^\s*Zutaten\s*:\s*", "", text, flags=re.I)
 
     precaution = re.search(
         r"\bKann\s+(?:Spuren\s+von\s+|enthalten\s*:?)?(.+?)(?=\)\s*\.?|\.?\s*$)",
