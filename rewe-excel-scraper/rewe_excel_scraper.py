@@ -683,16 +683,18 @@ def read_product_sections(page) -> dict:
     initial_main_text = _main_text(page)
     initial_sections = _extract_heading_sections(initial_main_text)
     for label in REWE_TAB_LABELS:
-        # Only inspect sections that are actually present on this product page.
-        if label not in initial_sections:
-            panel_texts[label] = None
-            continue
-        if label == "Produktbeschreibung" and initial_sections.get(label):
-            panel_texts[label] = initial_sections[label]
+        # REWE often renders the section controls as collapsed tabs/accordions;
+        # their headings are therefore absent from main.inner_text() until opened.
+        # Always probe the safe button/tab locator instead of treating a missing
+        # visible heading as proof that the panel does not exist.
+        initial_value = initial_sections.get(label)
+        if label == "Produktbeschreibung" and initial_value and _panel_content_is_valid(label, initial_value):
+            panel_texts[label] = initial_value
             continue
         value, opened = _click_rewe_section(page, label)
         if not value:
-            value = _extract_heading_sections(_main_text(page)).get(label)
+            updated_sections = _extract_heading_sections(_main_text(page))
+            value = updated_sections.get(label) or initial_value
         value = _strip_global_footer(value)
         if value and not _panel_content_is_valid(label, value):
             value = None
@@ -728,7 +730,7 @@ def read_product_sections(page) -> dict:
     if result.get("product_title") and result["product_title"] in lines:
         title_index = lines.index(result["product_title"])
         for candidate in lines[title_index + 1:title_index + 6]:
-            if candidate and not re.search(r"^(?:Marke\s*:|Konkreter Preis|Standort wählen|Artikelnummer)", candidate, re.I):
+            if candidate and not re.search(r"^(?:Marke\s*:|Konkreter Preis|Standort wählen|Artikelnummer)", candidate, re.I) and not re.search(r"im Online-Supermarkt|Lieferung zum Wunschtermin|Jetzt bei REWE bestellen|7\s*-\s*22\s*Uhr", candidate, re.I):
                 result["product_subtitle"] = candidate[:3000]
                 result["description"] = candidate[:3000]
                 break
