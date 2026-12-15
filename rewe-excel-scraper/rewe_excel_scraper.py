@@ -432,7 +432,7 @@ def _parse_panel_texts(panel_texts: dict[str, str | None], page) -> dict:
 
     # Keep each opened panel's own text. REWE varies between tables and plain text.
     description_lines = [x.strip() for x in description_panel.splitlines() if x.strip()]
-    description_lines = [x for x in description_lines if not re.match(r"Artikelnummer\\s*:?", x, re.I)]
+    description_lines = [x for x in description_lines if not re.match(r"Artikelnummer\s*:?", x, re.I)]
     description_long = clean(" ".join(description_lines))
     short_description = None
 
@@ -516,12 +516,12 @@ def read_product_sections(page) -> dict:
     if result.get("product_title") and result["product_title"] in lines:
         title_index = lines.index(result["product_title"])
         for candidate in lines[title_index + 1:title_index + 6]:
-            if candidate and not re.search(r"^(?:Marke\\s*:|Konkreter Preis|Standort wählen|Artikelnummer)", candidate, re.I):
+            if candidate and not re.search(r"^(?:Marke\s*:|Konkreter Preis|Standort wählen|Artikelnummer)", candidate, re.I):
                 result["product_subtitle"] = candidate[:3000]
                 result["description"] = candidate[:3000]
                 break
 
-    article_number = re.search(r"Artikelnummer\\s*:?\\s*([A-Za-z0-9-]+)", main_text, re.I)
+    article_number = re.search(r"Artikelnummer\s*:?\s*([A-Za-z0-9-]+)", main_text, re.I)
     result["product_information"] = f"Artikelnummer {article_number.group(1)}" if article_number else None
 
     # Breadcrumbs may be outside <main>; collect links for actual category pages.
