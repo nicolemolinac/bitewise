@@ -369,13 +369,25 @@ def read_product_sections(page) -> dict:
     else:
         result["preparation_instructions"] = click_and_read_section(page, [r"^Zubereitung$", r"^Verwendung$"])
 
-    # Breadcrumbs are a better source of real category than the category URL slug.
-    try:
-        result["breadcrumb_category"] = clean(page.locator(
-            'nav[aria-label*="Breadcrumb" i], nav[aria-label*="Brotkrume" i], [data-testid*="breadcrumb" i]'
-        ).first.inner_text(timeout=1000))
-    except Exception:
-        result["breadcrumb_category"] = None
+    # Prefer the product breadcrumb. REWE templates do not always label it as "Breadcrumb".
+    result["breadcrumb_category"] = None
+    breadcrumb_selectors = [
+        'nav[aria-label*="Breadcrumb" i] a',
+        'nav[aria-label*="Brotkrume" i] a',
+        '[data-testid*="breadcrumb" i] a',
+        'main nav a[href*="/shop/c/"]',
+        'main [class*="breadcrumb" i] a',
+    ]
+    for selector in breadcrumb_selectors:
+        try:
+            loc = page.locator(selector)
+            labels = [clean(loc.nth(i).inner_text(timeout=400)) for i in range(min(loc.count(), 12))]
+            labels = [x for x in labels if x]
+            if labels:
+                result["breadcrumb_category"] = " > ".join(labels)
+                break
+        except Exception:
+            continue
     return result
 
 
