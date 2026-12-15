@@ -685,7 +685,7 @@ def _visible_nutrition_table(page) -> bool:
 
 
 def read_product_sections(page) -> dict:
-    """Open and read each of REWE's six real information panels individually."""
+    """Open and read each recognized REWE information panel individually."""
     panel_texts = {}
     product_url_before = page.url
     initial_main_text = _main_text(page)
@@ -709,8 +709,10 @@ def read_product_sections(page) -> dict:
             value = None
         if value:
             # If a click returned the whole main page, isolate the active panel by its heading.
-            if len(value) > 18000:
-                value = value[:18000]
+            # Excel supports up to 32,767 characters per cell; keep as much
+            # original panel text as possible without exceeding that limit.
+            if len(value) > 32700:
+                value = value[:32700]
             panel_texts[label] = value
         else:
             panel_texts[label] = None
