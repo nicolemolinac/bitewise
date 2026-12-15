@@ -316,6 +316,10 @@ def _parse_ingredients_and_allergens(raw: str | None) -> tuple[str | None, str |
     allergen_match = re.search(r"\b(Kann\s+(?:Spuren\s+von\s+)?[^.]+(?:enthalten)?\.?)", text, re.I)
     allergens = clean(allergen_match.group(1)) if allergen_match else None
     ingredients = clean(text[:allergen_match.start()]) if allergen_match else clean(text)
+    if not allergens:
+        # REWE also marks allergens by uppercase emphasis inside the ingredient list.
+        emphasized = re.findall(r"(?<![A-Za-zÄÖÜäöüß])([A-ZÄÖÜ]{3,}(?:[- ][A-ZÄÖÜ]{2,})*)(?![A-Za-zÄÖÜäöüß])", text)
+        allergens = clean(", ".join(dict.fromkeys(emphasized))) if emphasized else None
     return ingredients, allergens
 
 
@@ -593,7 +597,7 @@ def scrape_product_details(products: list[dict], page) -> list[dict]:
                 row["country_of_origin"] = origin_match.group(1).strip()
             try:
                 page_text = page.locator("main").inner_text(timeout=1500)
-                max_qty = re.search(r"(?:maximal|max\.? Menge|höchstens)\s*(\d+)\s*(?:Stück|Stk\.?|Packungen)?", page_text, re.I)
+                max_qty = re.search(r"(?:Maximale Bestellmenge|maximal|max\.? Menge|höchstens)\s*:?\s*(\d+)\s*(?:Stück|Stk\.?|Packungen)?", page_text, re.I)
                 row["max_order_quantity"] = int(max_qty.group(1)) if max_qty else None
                 if re.search(r"ausverkauft|nicht verfügbar|derzeit nicht lieferbar", page_text, re.I):
                     row["availability"] = "unavailable"
@@ -602,6 +606,8 @@ def scrape_product_details(products: list[dict], page) -> list[dict]:
             except Exception:
                 pass
 
+            if interactive.get("product_title"):
+                row["name_original"] = interactive["product_title"]
             # Use the final breadcrumb item as the actual product category.
             if row.get("breadcrumb_category"):
                 crumbs = [part.strip() for part in re.split(r"\s*(?:>|›|/)\s*", row["breadcrumb_category"]) if part.strip()]
@@ -610,21 +616,11 @@ def scrape_product_details(products: list[dict], page) -> list[dict]:
                 # "bonus" is the source listing bucket, not a meaningful product category.
                 row["category"] = None
 
-            # Parse the full product description from the product header if JSON-LD/meta is generic.
-            if not row.get("description"):
-                try:
-                    row["description"] = clean(page.locator("main").inner_text(timeout=1500)[:2500])
-                except Exception:
-                    pass
-
-            required_panels = ("description", "nutrition", "ingredients_allergens_raw",
-                               "storage_instructions", "article_details", "contact")
-            found = sum(bool(row.get(k)) for k in required_panels)
-            row["detail_status"] = "success" if found == len(required_panels) else "partial"
-            row["detail_panels_found"] = found
-            row["detail_panels_expected"] = len(required_panels)
-            missing = [k for k in required_panels if not row.get(k)]
-            row["detail_missing_panels"] = ", ".join(missing) if missing else None
+            found = int(row.get("detail_panels_found") or 0)
+            expected = int(row.get("detail_panels_expected") or 6)
+            row["detail_status"] = "success" if found == expected else "partial"
+            # Missing panel content is explicitly listed; never count a footer as a panel.
+            row["detail_missing_panels"] = row.get("detail_missing_panels") or None
         except Exception as exc:
             row["detail_status"] = "error"
             row["detail_error"] = str(exc)[:1000]
