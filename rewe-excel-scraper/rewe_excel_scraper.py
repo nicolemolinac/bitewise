@@ -228,7 +228,15 @@ def scrape_catalog(postcode: str, limit: int | None, page) -> list[dict]:
         try:
             by_id = {}
             for page_url, html in scraper._browser_category_pages(page, category_url):
-                for product in scraper.extract(html, page_url, category):
+                soup = BeautifulSoup(html, "html.parser")
+                product_link_count = len({
+                    a.get("href", "").split("#")[0]
+                    for a in soup.select('a[href*="/shop/p/"]')
+                    if a.get("href")
+                })
+                extracted_page = scraper.extract(html, page_url, category)
+                print(f"[CATALOG PAGE] {page_url} | product links: {product_link_count} | extracted: {len(extracted_page)}")
+                for product in extracted_page:
                     current = by_id.get(product["external_id"])
                     if current is None or (
                         (not current.get("product_url") and product.get("product_url"))
