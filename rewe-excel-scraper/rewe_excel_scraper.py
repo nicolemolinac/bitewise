@@ -25,6 +25,25 @@ from app.rewe.scraper import (  # noqa: E402
 
 # Initial full-catalog sources supplied by the user. The REWE master listing
 # (/shop/productList) is intentionally excluded from this first extraction.
+CATEGORY_LABELS = {
+    "obst-gemuese": "Obst & Gemüse",
+    "fleisch-wurst-fisch": "Fleisch, Wurst & Fisch",
+    "kaese-eier-molkerei": "Käse, Eier & Molkerei",
+    "tiefkuehlkost": "Tiefkühlkost",
+    "backwaren-cerealien-aufstriche": "Backwaren, Cerealien & Aufstriche",
+    "kochen-backen": "Kochen & Backen",
+    "oele-sossen-gewuerze": "Öle, Soßen & Gewürze",
+    "fertiggerichte-konserven": "Fertiggerichte & Konserven",
+    "suesses-salziges": "Süßes & Salziges",
+    "kaffee-tee-kakao": "Kaffee, Tee & Kakao",
+    "getraenke-genussmittel": "Getränke & Genussmittel",
+    "drogerie-gesundheit": "Drogerie & Gesundheit",
+    "baby-kind": "Baby & Kind",
+    "tierbedarf": "Tierbedarf",
+    "kueche-haushalt": "Küche & Haushalt",
+    "haus-freizeit": "Haus & Freizeit",
+}
+
 REWE_CATEGORY_URLS = [
     "https://www.rewe.de/shop/c/obst-gemuese/",
     "https://www.rewe.de/shop/c/fleisch-wurst-fisch/",
@@ -66,7 +85,7 @@ DATA_DICTIONARY = {
     "product_information": "REWE article number shown in Produktbeschreibung.",
     "product_name": "Visible product title from the category listing.",
     "brand": "Brand, when provided by REWE.",
-    "category": "Best available product category; not the generic bonus source bucket.",
+    "category": "Top-level REWE category assigned from the category URL where the product was discovered.",
     "source_category": "Category URL slug from which the product was collected.",
     "source_categories": "All category source slugs where the product was discovered.",
     "catalog_price_raw": "Raw listing price signal; may be the unit price and must not be interpreted as package selling price without validation.",
@@ -301,6 +320,7 @@ def scrape_catalog(postcode: str, limit: int | None, page) -> list[dict]:
         for row in category_rows:
             row["source_category"] = category
             row["source_categories"] = [category]
+            row["category"] = CATEGORY_LABELS.get(category, category.replace("-", " ").title())
             key = str(row.get("external_id") or row.get("product_url") or row.get("name_original"))
             previous = products_by_id.get(key)
             if previous is None:
@@ -768,13 +788,12 @@ def scrape_product_details(products: list[dict], page) -> list[dict]:
                 listing_name = re.sub(r"\s*\([^)]*1\s*(?:kg|l)\s*=.*$", "", listing_name, flags=re.I)
                 listing_name = re.sub(r"\s+\d+(?:[.,]\d+)?\s*(?:g|kg|ml|l)\s*$", "", listing_name, flags=re.I)
                 row["name_original"] = listing_name.strip() or row.get("name_original")
-            # Use the final breadcrumb item as the actual product category.
-            if row.get("breadcrumb_category"):
-                crumbs = [part.strip() for part in re.split(r"\s*(?:>|›|/)\s*", row["breadcrumb_category"]) if part.strip()]
-                row["category"] = crumbs[-1] if crumbs else None
-            elif str(row.get("category") or "").strip().lower() == "bonus":
-                # "bonus" is the source listing bucket, not a meaningful product category.
-                row["category"] = None
+            # Keep the top-level category assigned from the source category URL.
+            # Product-page breadcrumbs remain available separately for later refinement.
+            row["category"] = CATEGORY_LABELS.get(
+                str(row.get("source_category") or ""),
+                row.get("category"),
+            )
 
             found = int(row.get("detail_panels_found") or 0)
             expected = int(row.get("detail_panels_expected") or 6)
