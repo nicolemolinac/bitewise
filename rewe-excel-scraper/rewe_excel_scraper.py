@@ -567,9 +567,10 @@ def _parse_panel_texts(panel_texts: dict[str, str | None], page, initial_main_te
     if not manufacturer_match:
         manufacturer_match = re.search(r"([A-ZÄÖÜ][^\n,]{2,100}(?:GmbH|mbH|AG|KG|SE|OHG))", contact_panel)
     origin_match = re.search(
-        r"(?:Ort der Erzeugung|Ursprungsland|Ursprung|Herkunft|Hergestellt in)\s*:?\s*(.+?)(?=\s+(?:Marke|Eigenschaften|Öko Kontrollstelle|Serviervorschlag|Fischfanggebiet|Fangmethode|Sorte|Alkoholgehalt|Landwirtschaft)\s*:|[.;\n]|$)",
+        r"(?:Ort der Erzeugung|Ursprungsland|Ursprung|Herkunft|Hergestellt in)\s*:?\s*(.+?)(?=\s+(?:Marke|Eigenschaften|Öko Kontrollstelle|Serviervorschlag|Fischfanggebiet|Fangmethode|Sorte|Alkoholgehalt|Landwirtschaft)\b|[.;\n]|$)",
         article_panel + "\n" + hints_panel, re.I
     )
+    net_match = re.search(r"(?:Nettofüllmenge|Füllmenge)\s*:?\s*([0-9]+(?:[.,][0-9]+)?\s*(?:g|kg|ml|l|Stück))", article_panel, re.I)
     drained_match = re.search(r"Abtropfgewicht\s*:?\s*([0-9]+(?:[.,][0-9]+)?\s*(?:g|kg|ml|l))", article_panel, re.I)
 
     present_labels = [label for label in REWE_TAB_LABELS if label in visible_sections or panel_texts.get(label) is not None]
@@ -589,6 +590,7 @@ def _parse_panel_texts(panel_texts: dict[str, str | None], page, initial_main_te
         "contact": clean(contact_panel),
         "sustainability": clean(sustainability_panel),
         "warnings_raw": clean(warnings_panel),
+        "net_quantity": clean(net_match.group(1)) if net_match else None,
         "drained_weight": clean(drained_match.group(1)) if drained_match else None,
         "brand_from_detail": clean(brand_match.group(1)) if brand_match else None,
         "manufacturer": clean(manufacturer_match.group(1)) if manufacturer_match else None,
@@ -790,7 +792,7 @@ def scrape_product_details(products: list[dict], page) -> list[dict]:
             # Do not use global page-text heuristics for fields that REWE exposes in tabs:
             # that was the source of the duplicated/mixed values in the first Excel export.
             for field in ("ingredients", "nutrition", "allergens", "storage_instructions",
-                          "preparation_instructions", "manufacturer"):
+                          "preparation_instructions", "manufacturer", "net_quantity", "country_of_origin"):
                 details[field] = None
             details["product_detail_text"] = None
             interactive = read_product_sections(page)
