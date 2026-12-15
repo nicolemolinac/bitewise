@@ -101,6 +101,8 @@ DATA_DICTIONARY = {
     "description": "Short visible product subtitle from the REWE product page.",
     "description_long": "Long-form product description and marketing copy from Produktbeschreibung.",
     "product_description_raw": "Raw Produktbeschreibung section, including the REWE article number.",
+    "all_panels_raw": "JSON object with the original title and extracted text of every product information panel found on the page.",
+    "inhaltsstoffe_raw": "Original content from the separate Inhaltsstoffe panel, when present.",
     "nutrition_raw": "Original rendered Nährwerte section text.",
     "hints_raw": "Original Hinweise section, including storage and preparation instructions.",
     "ingredients_allergens_raw": "Complete original text from REWE's combined Zutaten & Allergene section.",
@@ -597,8 +599,13 @@ def _parse_panel_texts(panel_texts: dict[str, str | None], page, initial_main_te
     visible_sections = _extract_heading_sections(initial_main_text)
     description_panel = panel_texts.get("Produktbeschreibung") or visible_sections.get("Produktbeschreibung") or ""
     nutrition_panel = panel_texts.get("Nährwerte") or visible_sections.get("Nährwerte") or ""
-    ingredients_panel = (panel_texts.get("Zutaten & Allergene") or visible_sections.get("Zutaten & Allergene")
-                         or panel_texts.get("Inhaltsstoffe") or visible_sections.get("Inhaltsstoffe") or "")
+    ingredients_panel = panel_texts.get("Zutaten & Allergene") or visible_sections.get("Zutaten & Allergene") or ""
+    inhaltsstoffe_panel = panel_texts.get("Inhaltsstoffe") or visible_sections.get("Inhaltsstoffe") or ""
+    all_panels = {
+        label: clean(panel_texts.get(label) or visible_sections.get(label))
+        for label in REWE_TAB_LABELS
+        if clean(panel_texts.get(label) or visible_sections.get(label))
+    }
     hints_panel = panel_texts.get("Hinweise") or visible_sections.get("Hinweise") or ""
     article_panel = panel_texts.get("Artikeldetails") or visible_sections.get("Artikeldetails") or ""
     contact_panel = panel_texts.get("Kontakt") or visible_sections.get("Kontakt") or ""
@@ -646,6 +653,8 @@ def _parse_panel_texts(panel_texts: dict[str, str | None], page, initial_main_te
         "nutrition": clean(nutrition_panel),
         "nutrition_raw": clean(nutrition_panel),
         "ingredients_allergens_raw": clean(ingredients_panel),
+        "inhaltsstoffe_raw": clean(inhaltsstoffe_panel),
+        "all_panels_raw": json.dumps(all_panels, ensure_ascii=False) if all_panels else None,
         "ingredients": ingredients,
         "allergens": allergens,
         "hints_raw": clean(hints_panel),
@@ -826,7 +835,7 @@ def scrape_product_details(products: list[dict], page) -> list[dict]:
         row = dict(product)
         url = row.get("product_url")
         row.update({
-            "description": None, "product_subtitle": None, "description_long": None, "product_description_raw": None, "ingredients": None, "ingredients_allergens_raw": None, "nutrition": None, "nutrition_raw": None, "hints_raw": None,
+            "description": None, "product_subtitle": None, "description_long": None, "product_description_raw": None, "all_panels_raw": None, "inhaltsstoffe_raw": None, "ingredients": None, "ingredients_allergens_raw": None, "nutrition": None, "nutrition_raw": None, "hints_raw": None,
             "allergens": None, "storage_instructions": None,
             "preparation_instructions": None, "country_of_origin": None,
             "manufacturer": None, "net_quantity": None,
@@ -973,7 +982,7 @@ def export_excel(products: list[dict]) -> None:
             "availability": p.get("availability"),
             "max_order_quantity": p.get("max_order_quantity"),
             **{key: p.get(key) for key in (
-                "description", "product_subtitle", "description_long", "product_description_raw", "product_information", "ingredients_allergens_raw", "ingredients", "nutrition", "nutrition_raw", "hints_raw", "nutrition_format", "allergens",
+                "description", "product_subtitle", "description_long", "product_description_raw", "all_panels_raw", "inhaltsstoffe_raw", "product_information", "ingredients_allergens_raw", "ingredients", "nutrition", "nutrition_raw", "hints_raw", "nutrition_format", "allergens",
                 "storage_instructions", "preparation_instructions", "article_details", "contact", "sustainability", "warnings_raw", "drained_weight",
                 "country_of_origin", "manufacturer", "net_quantity",
                 "product_detail_text", "detail_status", "detail_error", "detail_panels_found", "detail_panels_expected", "detail_missing_panels",
