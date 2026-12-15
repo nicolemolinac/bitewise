@@ -176,104 +176,76 @@ def extract_detail(html: str) -> dict:
     return details
 
 
-def login_before_scraping() -> None:
-    """Open REWE once and wait for the user to finish login before any scraping."""
-    try:
-        from playwright.sync_api import sync_playwright
-    except ImportError as exc:
-        raise RuntimeError("Playwright is required. Install requirements and run playwright install chromium.") from exc
-
-    with sync_playwright() as pw:
-        executable = _find_chrome_for_testing(pw)
-        if not executable:
-            raise RuntimeError("Chrome for Testing was not found. Run: python3 -m playwright install chromium")
-        BROWSER_PROFILE.mkdir(parents=True, exist_ok=True)
-        context = pw.chromium.launch_persistent_context(
-            user_data_dir=str(BROWSER_PROFILE),
-            executable_path=executable,
-            headless=False,
-            locale="de-DE",
-            args=["--no-first-run", "--no-default-browser-check", "--no-sandbox",
-                  "--disable-dev-shm-usage", "--disable-gpu",
-                  "--disable-blink-features=AutomationControlled",
-                  "--password-store=basic", "--use-mock-keychain"],
-        )
-        try:
-            page = context.pages[0] if context.pages else context.new_page()
-            page.goto("https://www.rewe.de/", wait_until="domcontentloaded", timeout=60000)
-            print("\\n[LOGIN] Primero inicia sesión en REWE en la ventana abierta.")
-            print("[LOGIN] Completa el código de verificación y configura tu código postal/dirección.")
-            print("[LOGIN] No se abrirán categorías ni productos hasta que confirmes aquí.")
-            input("[LOGIN] Cuando veas tu cuenta iniciada, vuelve aquí y pulsa ENTER: ")
-        finally:
-            context.close()
+def open_rewe_session(pw):
+    """Launch one persistent browser and keep it alive for the entire scraping run."""
+    executable = _find_chrome_for_testing(pw)
+    if not executable:
+        raise RuntimeError("Chrome for Testing was not found. Run: python3 -m playwright install chromium")
+    BROWSER_PROFILE.mkdir(parents=True, exist_ok=True)
+    context = pw.chromium.launch_persistent_context(
+        user_data_dir=str(BROWSER_PROFILE),
+        executable_path=executable,
+        headless=False,
+        locale="de-DE",
+        args=["--no-first-run", "--no-default-browser-check", "--no-sandbox",
+              "--disable-dev-shm-usage", "--disable-gpu",
+              "--disable-blink-features=AutomationControlled",
+              "--password-store=basic", "--use-mock-keychain"],
+    )
+    page = context.pages[0] if context.pages else context.new_page()
+    page.goto("https://www.rewe.de/", wait_until="domcontentloaded", timeout=60000)
+    print("\\n[LOGIN] Inicia sesión en REWE y completa cualquier código de verificación.")
+    print("[LOGIN] Configura/confirmar dirección y código postal si REWE lo solicita.")
+    input("[LOGIN] Cuando tu cuenta esté iniciada, vuelve aquí y pulsa ENTER: ")
+    print("[LOGIN] Continuamos usando ESTA MISMA ventana y sesión. No se cerrará entre etapas.")
+    return context, page
 
 
-def scrape_catalog(postcode: str, limit: int | None) -> list[dict]:
-    scraper = ReweCatalogScraper(delay=0.35, browser_enabled=True)
+def scrape_catalog(postcode: str, limit: int | None, page) -> list[dict]:
+    """Collect category pages using the already-authenticated browser page."""
+    scraper = ReweCatalogScraper(delay=0.35, browser_enabled=False)
     products_by_id: dict[str, dict] = {}
+    scraper._set_delivery_location(page, postcode)
     for category_url in REWE_CATEGORY_URLS:
         category = category_url.rstrip("/").split("/")[-1] or "bonus"
-        print(f"\n[CATALOG] {category}")
+        print(f"\\n[CATALOG] {category}")
         category_rows: list[dict] = []
-
-        def collect(product: dict, _postcode: str):
-            category_rows.append(dict(product))
-            return True
-
-        report = scraper.run(collect, postcode, urls=[category_url])
-        print(
-            f"[CATALOG] status={report.get('status')} "
-            f"pages={report.get('pages_processed')} products={len(category_rows)} "
-            f"errors={report.get('errors', [])[:1]}"
-        )
+        try:
+            by_id = {}
+            for page_url, html in scraper._browser_category_pages(page, category_url):
+                for product in scraper.extract(html, page_url, category):
+                    current = by_id.get(product["external_id"])
+                    if current is None or (
+                        (not current.get("product_url") and product.get("product_url"))
+                        or (current.get("price") is None and product.get("price") is not None)
+                    ):
+                        by_id[product["external_id"]] = product
+            category_rows = list(by_id.values())
+            if not category_rows:
+                print("[CATALOG WARNING] No se encontraron productos en esta categoría.")
+        except Exception as exc:
+            print(f"[CATALOG ERROR] {category}: {str(exc)[:300]}")
         for row in category_rows:
             key = str(row.get("external_id") or row.get("product_url") or row.get("name_original"))
             previous = products_by_id.get(key)
             if previous is None:
                 products_by_id[key] = row
             else:
-                # Preserve the richest row across category overlaps.
                 for field, value in row.items():
                     if previous.get(field) in (None, "", "unknown") and value not in (None, ""):
                         previous[field] = value
+        print(f"[CATALOG] Products in category: {len(category_rows)}; unique total: {len(products_by_id)}")
         if limit and len(products_by_id) >= limit:
             break
-
     products = list(products_by_id.values())
     if limit:
         products = products[:limit]
-    print(f"\n[CATALOG] Unique products collected: {len(products)}")
+    print(f"\\n[CATALOG] Unique products collected: {len(products)}")
     return products
 
 
-def scrape_product_details(products: list[dict]) -> list[dict]:
-    try:
-        from playwright.sync_api import sync_playwright
-    except ImportError as exc:
-        raise RuntimeError("Playwright is required. Install requirements and run playwright install chromium.") from exc
-
+def scrape_product_details(products: list[dict], page) -> list[dict]:
     enriched = []
-    with sync_playwright() as pw:
-        context = None
-        page = None
-        try:
-            executable = _find_chrome_for_testing(pw)
-            if not executable:
-                raise RuntimeError("Chrome for Testing was not found. Run: python3 -m playwright install chromium")
-            BROWSER_PROFILE.mkdir(parents=True, exist_ok=True)
-            context = pw.chromium.launch_persistent_context(
-                user_data_dir=str(BROWSER_PROFILE),
-                executable_path=executable,
-                headless=False,
-                locale="de-DE",
-                args=["--no-first-run", "--no-default-browser-check", "--no-sandbox",
-                      "--disable-dev-shm-usage", "--disable-gpu",
-                      "--disable-blink-features=AutomationControlled",
-                      "--password-store=basic", "--use-mock-keychain"],
-            )
-            page = context.pages[0] if context.pages else context.new_page()
-
             for index, product in enumerate(products, start=1):
                 row = dict(product)
                 url = row.get("product_url")
@@ -318,17 +290,6 @@ def scrape_product_details(products: list[dict]) -> list[dict]:
                     print(f"[DETAIL ERROR] {row['detail_error']}")
                 enriched.append(row)
                 time.sleep(DETAIL_DELAY_SECONDS)
-        finally:
-            if page:
-                try:
-                    page.close()
-                except Exception:
-                    pass
-            if context:
-                try:
-                    context.close()
-                except Exception:
-                    pass
     return enriched
 
 
@@ -391,14 +352,24 @@ def main():
     parser.add_argument("--limit", type=int, default=None, help="Limit products for a test run; omit for full catalog.")
     args = parser.parse_args()
 
-    login_before_scraping()
-    products = scrape_catalog(args.postcode, args.limit)
-    if not products:
-        raise SystemExit("No REWE products were collected. Check REWE delivery location / browser session.")
-    products = scrape_product_details(products)
-    export_excel(products)
-    counts = Counter(p.get("detail_status", "unknown") for p in products)
-    print("[QA] Detail status:", dict(counts))
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError as exc:
+        raise RuntimeError("Playwright is required. Install requirements and run playwright install chromium.") from exc
+
+    # One Playwright process, one persistent context and one page from login through final product.
+    with sync_playwright() as pw:
+        context, page = open_rewe_session(pw)
+        try:
+            products = scrape_catalog(args.postcode, args.limit, page)
+            if not products:
+                raise SystemExit("No REWE products were collected. Check the logged-in delivery location.")
+            products = scrape_product_details(products, page)
+            export_excel(products)
+            counts = Counter(p.get("detail_status", "unknown") for p in products)
+            print("[QA] Detail status:", dict(counts))
+        finally:
+            context.close()
 
 
 if __name__ == "__main__":
