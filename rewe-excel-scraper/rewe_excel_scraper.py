@@ -356,12 +356,28 @@ REWE_TAB_LABELS = [
 ]
 
 
+def _strip_global_footer(value: str | None) -> str | None:
+    """Remove REWE site-wide footer/navigation accidentally rendered inside main."""
+    text = clean(value)
+    if not text:
+        return None
+    for marker in (r"\bHilfe\s*&\s*Sonstiges\b",
+                   r"\bDas\s+Unternehmen\s+Karriere\s+Ausbildung\b",
+                   r"\bREWE\s+To\s+Go\b",
+                   r"\bDatenschutz\s+Impressum\b"):
+        match = re.search(marker, text, re.I)
+        if match:
+            text = text[:match.start()].strip()
+    return clean(text)
+
+
 def _main_text(page) -> str:
     """Return product main content, excluding global navigation and footer."""
     try:
-        return page.locator("main").inner_text(timeout=5000)
+        value = page.locator("main").inner_text(timeout=5000)
     except Exception:
-        return page.locator("body").inner_text(timeout=5000)
+        value = page.locator("body").inner_text(timeout=5000)
+    return _strip_global_footer(value) or ""
 
 
 def _line_index(lines: list[str], pattern: str, start: int = 0) -> int:
@@ -388,7 +404,7 @@ def _extract_heading_sections(text: str | None) -> dict[str, str | None]:
             if any(candidate == name.casefold() for name in REWE_TAB_LABELS):
                 break
             end += 1
-        sections[label] = clean(" ".join(lines[index + 1:end]))
+        sections[label] = _strip_global_footer(" ".join(lines[index + 1:end]))
     return sections
 
 
@@ -471,16 +487,18 @@ def _extract_manufacturer(contact_text: str | None) -> str | None:
 
 
 def _extract_country_of_origin(article_text: str | None, hints_text: str | None = None) -> str | None:
-    source = " ".join(x for x in (article_text, hints_text) if x)
+    # Origin is an article-detail attribute. Hints may contain unrelated storage
+    # instructions, so never append them to the origin source.
+    source = article_text or ""
     match = re.search(
-        r"(?:Ort der Erzeugung|Ursprungsland|Ursprung|Herkunft|Hergestellt in)\s*:?\s*(.+?)(?=\s+(?:Marke|Eigenschaften|Öko Kontrollstelle|Serviervorschlag|Fischfanggebiet|Fangmethode|Sorte|Alkoholgehalt)\b|[.;]|$)",
+        r"(?:Ort der Erzeugung|Ursprungsland|Ursprung|Herkunft|Hergestellt in)\\s*:?\\s*(.+?)(?=\\s+(?:Marke|Eigenschaften|Öko Kontrollstelle|Serviervorschlag|Fischfanggebiet|Fangmethode|Sorte|Alkoholgehalt|Aufbewahrung|Verwendung|Kontakt)\\b|[.;]|$)",
         source, re.I
     )
     if not match:
         return None
     value = clean(match.group(1)) or ""
     if "EU-/Nicht-EU-Landwirtschaft".casefold() not in value.casefold():
-        value = re.sub(r"\s+Landwirtschaft$", "", value, flags=re.I)
+        value = re.sub(r"\\s+Landwirtschaft$", "", value, flags=re.I)
     return value or None
 
 
@@ -528,41 +546,8 @@ def _click_rewe_section(page, label: str):
                 except Exception:
                     pass
 
-            for selector in (
-                'main [role="tabpanel"]:visible',
-                'main [data-state="active"]:visible',
-                'main [aria-live]:visible',
-            ):
-                try:
-                    panels = page.locator(selector)
-                    for i in range(min(panels.count(), 6)):
-                        value = clean(panels.nth(i).inner_text(timeout=1000))
-                        if value and label.lower() not in value.lower() and len(value) > 10:
-                            return value, True
-                except Exception:
-                    pass
-
-            # Non-ARIA accordion layouts often place the panel beside the clicked control.
-            # Inspect nearby siblings, but never return the entire page (which polluted every field).
-            try:
-                nearby = locator.evaluate("""el => {
-                    let node = el;
-                    for (let depth = 0; depth < 4 && node; depth++, node = node.parentElement) {
-                        const siblings = [];
-                        let next = node.nextElementSibling;
-                        for (let i = 0; next && i < 3; i++, next = next.nextElementSibling) {
-                            const value = (next.innerText || '').trim();
-                            if (value.length > 10) siblings.push(value);
-                        }
-                        if (siblings.length) return siblings.join('\\n');
-                    }
-                    return '';
-                }""")
-                nearby = clean(nearby)
-                if nearby:
-                    return nearby, True
-            except Exception:
-                pass
+            # Do not read an arbitrary visible tabpanel: it may belong to another
+            # section. If REWE has no aria-controls, read the updated main headings.
             return None, True
         except Exception:
             continue
@@ -588,7 +573,9 @@ def _panel_content_is_valid(label: str, value: str | None) -> bool:
         "Hinweise": r"Aufbewahrung|Lagerung|Zubereitung|Verwendung|Information",
         "Artikeldetails": r"Marke|Eigenschaften|Packungsgröße|Sorte|Haltungsform|Ursprung",
         "Kontakt": r"Kontaktname|Kontaktadresse|Abfüller|Abfüller-Adresse|GmbH|mbH|AG|KG|Postfach",
-        "Inhaltsstoffe": r"Inhaltsstoffe|Tenside|Bleichmittel|Enzyme",
+        "Inhaltsstoffe": r"Inhaltsstoffe|Tenside|Bleichmittel|Enzyme|anionische|nichtionische",
+        "Nachhaltigkeit": r"Nachhaltigkeit|Siegel|Recycling|Verpackung|Umwelt",
+        "Gefahren- / Warnhinweise": r"Gefahren|Warnhinweis|Achtung|Gefahr|Sicherheitshinweis",
     }
     pattern = checks.get(label)
     return bool(pattern and re.search(pattern, value, re.I))
@@ -597,20 +584,23 @@ def _panel_content_is_valid(label: str, value: str | None) -> bool:
 def _parse_panel_texts(panel_texts: dict[str, str | None], page, initial_main_text: str | None = None) -> dict:
     initial_main_text = initial_main_text or _main_text(page)
     visible_sections = _extract_heading_sections(initial_main_text)
-    description_panel = panel_texts.get("Produktbeschreibung") or visible_sections.get("Produktbeschreibung") or ""
-    nutrition_panel = panel_texts.get("Nährwerte") or visible_sections.get("Nährwerte") or ""
-    ingredients_panel = panel_texts.get("Zutaten & Allergene") or visible_sections.get("Zutaten & Allergene") or ""
-    inhaltsstoffe_panel = panel_texts.get("Inhaltsstoffe") or visible_sections.get("Inhaltsstoffe") or ""
-    all_panels = {
-        label: clean(panel_texts.get(label) or visible_sections.get(label))
-        for label in REWE_TAB_LABELS
-        if clean(panel_texts.get(label) or visible_sections.get(label))
-    }
-    hints_panel = panel_texts.get("Hinweise") or visible_sections.get("Hinweise") or ""
-    article_panel = panel_texts.get("Artikeldetails") or visible_sections.get("Artikeldetails") or ""
-    contact_panel = panel_texts.get("Kontakt") or visible_sections.get("Kontakt") or ""
-    sustainability_panel = panel_texts.get("Nachhaltigkeit") or visible_sections.get("Nachhaltigkeit") or ""
-    warnings_panel = panel_texts.get("Gefahren- / Warnhinweise") or visible_sections.get("Gefahren- / Warnhinweise") or ""
+    # Sanitize each source independently before mapping it to a column.
+    clean_panels = {}
+    for label in REWE_TAB_LABELS:
+        candidate = _strip_global_footer(panel_texts.get(label) or visible_sections.get(label))
+        if candidate and _panel_content_is_valid(label, candidate):
+            clean_panels[label] = candidate
+
+    description_panel = clean_panels.get("Produktbeschreibung", "")
+    nutrition_panel = clean_panels.get("Nährwerte", "")
+    ingredients_panel = clean_panels.get("Zutaten & Allergene", "")
+    inhaltsstoffe_panel = clean_panels.get("Inhaltsstoffe", "")
+    all_panels = clean_panels
+    hints_panel = clean_panels.get("Hinweise", "")
+    article_panel = clean_panels.get("Artikeldetails", "")
+    contact_panel = clean_panels.get("Kontakt", "")
+    sustainability_panel = clean_panels.get("Nachhaltigkeit", "")
+    warnings_panel = clean_panels.get("Gefahren- / Warnhinweise", "")
 
     # Keep the entire description after the article number, including multi-line copy and bullets.
     description_text = clean(description_panel) or ""
@@ -645,7 +635,7 @@ def _parse_panel_texts(panel_texts: dict[str, str | None], page, initial_main_te
     net_match = re.search(r"(?:Nettofüllmenge|Füllmenge)\s*:?\s*([0-9]+(?:[.,][0-9]+)?\s*(?:g|kg|ml|l|Stück))", article_panel, re.I)
     drained_match = re.search(r"Abtropfgewicht\s*:?\s*([0-9]+(?:[.,][0-9]+)?\s*(?:g|kg|ml|l))", article_panel, re.I)
 
-    present_labels = [label for label in REWE_TAB_LABELS if label in visible_sections or panel_texts.get(label) is not None]
+    present_labels = [label for label in REWE_TAB_LABELS if label in clean_panels]
     return {
         "description": None,
         "description_long": description_long,
@@ -701,6 +691,9 @@ def read_product_sections(page) -> dict:
         value, opened = _click_rewe_section(page, label)
         if not value:
             value = _extract_heading_sections(_main_text(page)).get(label)
+        value = _strip_global_footer(value)
+        if value and not _panel_content_is_valid(label, value):
+            value = None
         # A panel interaction must never navigate away from the product page.
         if page.url != product_url_before:
             print(f"[NAVIGATION GUARD] Unexpected URL after {label}: {page.url} — returning to product")
