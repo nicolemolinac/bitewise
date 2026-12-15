@@ -567,7 +567,7 @@ def scrape_product_details(products: list[dict], page) -> list[dict]:
                 except Exception:
                     pass
 
-            required_panels = ("nutrition", "ingredients_allergens_raw",
+            required_panels = ("description", "nutrition", "ingredients_allergens_raw",
                                "storage_instructions", "article_details", "contact")
             found = sum(bool(row.get(k)) for k in required_panels)
             row["detail_status"] = "success" if found == len(required_panels) else "partial"
