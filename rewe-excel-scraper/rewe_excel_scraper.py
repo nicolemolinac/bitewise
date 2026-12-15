@@ -365,7 +365,7 @@ def read_product_sections(page) -> dict:
     result = {}
     initial_text = _main_text(page)
     initial_lines = [line.strip() for line in initial_text.splitlines() if line.strip()]
-    article_number = re.search(r"Artikelnummer\\s*:?\\s*([A-Za-z0-9-]+)", initial_text, re.I)
+    article_number = re.search(r"Artikelnummer\s*:?\s*([A-Za-z0-9-]+)", initial_text, re.I)
     result["product_information"] = f"Artikelnummer {article_number.group(1)}" if article_number else None
     # The short subtitle beneath the product title is part of Produktbeschreibung.
     if len(initial_lines) >= 2:
