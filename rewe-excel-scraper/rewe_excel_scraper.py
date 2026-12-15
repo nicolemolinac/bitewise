@@ -55,7 +55,7 @@ DATA_DICTIONARY = {
     "description": "Product description from structured data or visible product detail text.",
     "ingredients": "Full ingredients declaration when exposed on the product page.",
     "nutrition": "Nutrition facts preserved as extracted from REWE, whether displayed as a table or plain text.",
-    "nutrition_format": "Observed rendering format of the REWE nutrition panel (table, text, or text_or_table)."
+    "nutrition_format": "Observed rendering format of the REWE nutrition panel (table, text, or text_or_table).",
     "allergens": "Allergen information when available.",
     "storage_instructions": "Storage and preservation instructions (Aufbewahrung/Lagerung).",
     "preparation_instructions": "Preparation or usage instructions (Zubereitung/Verwendung).",
