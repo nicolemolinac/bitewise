@@ -491,7 +491,7 @@ def _extract_country_of_origin(article_text: str | None, hints_text: str | None 
     # instructions, so never append them to the origin source.
     source = article_text or ""
     match = re.search(
-        r"(?:Ort der Erzeugung|Ursprungsland|Ursprung|Herkunft|Hergestellt in)\\s*:?\\s*(.+?)(?=\\s+(?:Marke|Eigenschaften|Öko Kontrollstelle|Serviervorschlag|Fischfanggebiet|Fangmethode|Sorte|Alkoholgehalt|Aufbewahrung|Verwendung|Kontakt)\\b|[.;]|$)",
+        r"(?:Ort der Erzeugung|Ursprungsland|Ursprung|Herkunft|Hergestellt in)\s*:?\s*(.+?)(?=\s+(?:Marke|Eigenschaften|Öko Kontrollstelle|Serviervorschlag|Fischfanggebiet|Fangmethode|Sorte|Alkoholgehalt|Aufbewahrung|Verwendung|Kontakt)\b|[.;]|$)",
         source, re.I
     )
     if not match:
@@ -566,6 +566,8 @@ def _section_after_heading(text: str, heading_pattern: str) -> str | None:
 def _panel_content_is_valid(label: str, value: str | None) -> bool:
     if not value or len(value.strip()) < 4:
         return False
+    if label == "Produktbeschreibung":
+        return not _is_placeholder(re.sub(r"^Artikelnummer\\s*:?[ \\u00a0]*[A-Za-z0-9-]+\\s*", "", value, flags=re.I))
     checks = {
         "Produktbeschreibung": r"Artikelnummer|Beschreibung|hergestellt|Produkt",
         "Nährwerte": r"Nährwerte|Energie|kJ|kcal|Fett|Kohlenhydrate|Eiweiß|Salz",
