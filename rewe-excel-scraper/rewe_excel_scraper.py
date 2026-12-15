@@ -265,41 +265,79 @@ SECTION_LABELS = {
 
 
 def click_and_read_section(page, patterns: list[str]) -> str | None:
-    """Open one REWE product tab/accordion and read only its associated panel."""
+    """Open one named tab and read its linked panel, avoiding global page text."""
+    selectors = ['[role="tab"]', '[role="button"]', 'button', 'a', 'summary', '[aria-expanded]']
     for pattern in patterns:
         regex = re.compile(pattern, re.I)
         candidates = []
-        for role in ("tab", "button"):
+        for selector in selectors:
             try:
-                candidates.append(page.get_by_role(role, name=regex).first)
+                loc = page.locator(selector).filter(has_text=regex)
+                for i in range(min(loc.count(), 6)):
+                    candidates.append(loc.nth(i))
             except Exception:
                 pass
         try:
-            candidates.append(page.locator("summary").filter(has_text=regex).first)
+            loc = page.get_by_text(regex, exact=True)
+            for i in range(min(loc.count(), 6)):
+                candidates.append(loc.nth(i))
         except Exception:
             pass
-        for locator in candidates:
+
+        for trigger in candidates:
             try:
-                if not locator.count() or not locator.is_visible():
+                if not trigger.is_visible():
                     continue
-                controls = locator.get_attribute("aria-controls")
-                locator.click(timeout=2500)
-                page.wait_for_timeout(250)
+                label = clean(trigger.inner_text(timeout=500)) or ""
+                if len(label) > 100 or not regex.search(label):
+                    continue
+                controls = trigger.get_attribute("aria-controls")
+                trigger_id = trigger.get_attribute("id")
+                trigger.click(timeout=2500)
+                page.wait_for_timeout(300)
+
                 if controls:
-                    panel = page.locator("#" + controls)
-                    if panel.count() and panel.is_visible():
-                        return clean(panel.inner_text(timeout=1500))
-                # Accordion implementations often put the panel beside the trigger.
-                panel_text = locator.evaluate("""el => {
-                    const p = el.closest('[data-state], [role="tablist"], details') ||
-                              el.parentElement?.parentElement;
-                    if (!p) return '';
-                    const candidates = [...p.querySelectorAll('[role="tabpanel"], [data-state="open"], [data-state="expanded"], details[open]')];
-                    const visible = candidates.find(x => x.getClientRects().length);
-                    return visible ? visible.innerText : '';
+                    try:
+                        panel = page.locator("#" + controls)
+                        if panel.count() and panel.is_visible():
+                            value = clean(panel.inner_text(timeout=1200))
+                            if value and value.lower() != label.lower():
+                                return value[:32700]
+                    except Exception:
+                        pass
+
+                # Select only a visible panel; do not fall back to the full page or broad card.
+                for selector in ('[role="tabpanel"]:visible', '[data-state="open"]:visible',
+                                 '[aria-hidden="false"][id]:visible'):
+                    try:
+                        panels = page.locator(selector)
+                        for i in range(panels.count()):
+                            panel = panels.nth(i)
+                            owner = panel.get_attribute("aria-labelledby")
+                            value = clean(panel.inner_text(timeout=800))
+                            if value and value.lower() != label.lower() and (
+                                not trigger_id or owner == trigger_id or selector.startswith('[role="tabpanel"]')
+                            ):
+                                return value[:32700]
+                    except Exception:
+                        pass
+
+                value = trigger.evaluate("""el => {
+                    if (el.tagName.toLowerCase() === 'summary') {
+                        const d = el.closest('details');
+                        return d && d.open ? d.innerText : '';
+                    }
+                    const id = el.getAttribute('aria-controls');
+                    if (id) {
+                        const p = document.getElementById(id);
+                        if (p && p.getClientRects().length) return p.innerText;
+                    }
+                    const n = el.nextElementSibling;
+                    return n && n.getClientRects().length ? n.innerText : '';
                 }""")
-                if panel_text and len(panel_text.strip()) > 2:
-                    return clean(panel_text)
+                value = clean(value)
+                if value and value.lower() != label.lower() and len(value) < 32700:
+                    return value
             except Exception:
                 continue
     return None
