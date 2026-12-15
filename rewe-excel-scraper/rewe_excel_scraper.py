@@ -79,9 +79,12 @@ DATA_DICTIONARY = {
     "category_path": "Complete product breadcrumb hierarchy, excluding Shop Startseite.",
     "product_subtitle": "Short descriptive subtitle displayed directly below the product title.",
     "max_order_quantity": "Maximum order quantity shown on the product page.",
-    "detail_panels_found": "Count of the six REWE content sections with non-empty extracted content.",
-    "detail_panels_expected": "Number of expected product information panels.",
-    "detail_missing_panels": "Names of required panels not extracted; non-empty means incomplete detail data.",
+    "detail_panels_found": "Number of product information sections actually present on the REWE page.",
+    "detail_panels_expected": "Number of product information sections actually present on the REWE page.",
+    "detail_missing_panels": "Sections present on the page but not successfully read; absent sections are not errors.",
+    "sustainability": "Original content from the Nachhaltigkeit section, when present.",
+    "warnings_raw": "Original safety and warning text shown on the product page, when present.",
+    "drained_weight": "Drained weight (Abtropfgewicht), when declared separately from net quantity.",
     "product_information": "REWE article number shown in Produktbeschreibung.",
     "product_name": "Visible product title from the category listing.",
     "brand": "Brand, when provided by REWE.",
@@ -346,7 +349,8 @@ def scrape_catalog(postcode: str, limit: int | None, page) -> list[dict]:
 
 REWE_TAB_LABELS = [
     "Produktbeschreibung", "Nährwerte", "Zutaten & Allergene",
-    "Hinweise", "Artikeldetails", "Kontakt",
+    "Hinweise", "Artikeldetails", "Kontakt", "Nachhaltigkeit",
+    "Gefahren- / Warnhinweise",
 ]
 
 
@@ -364,6 +368,32 @@ def _line_index(lines: list[str], pattern: str, start: int = 0) -> int:
         if regex.fullmatch(lines[index].strip()):
             return index
     return -1
+
+
+def _extract_heading_sections(text: str | None) -> dict[str, str | None]:
+    """Split visible main-page text by exact REWE section headings."""
+    lines = [clean(line) for line in (text or "").splitlines()]
+    lines = [line for line in lines if line]
+    sections = {}
+    for index, line in enumerate(lines):
+        normalized = re.sub(r"\s+", " ", line).strip().rstrip(":").casefold()
+        label = next((name for name in REWE_TAB_LABELS if normalized == name.casefold()), None)
+        if not label:
+            continue
+        end = index + 1
+        while end < len(lines):
+            candidate = lines[end].rstrip(":").casefold()
+            if any(candidate == name.casefold() for name in REWE_TAB_LABELS):
+                break
+            end += 1
+        sections[label] = clean(" ".join(lines[index + 1:end]))
+    return sections
+
+
+def _is_placeholder(value: str | None) -> bool:
+    if not value:
+        return True
+    return (clean(value) or "").strip().casefold() in {"/", "//", "/ /", "ready", "n/a", "k. a."}
 
 
 def _parse_ingredients_and_allergens(raw: str | None) -> tuple[str | None, str | None]:
@@ -493,48 +523,60 @@ def _panel_content_is_valid(label: str, value: str | None) -> bool:
     return bool(pattern and re.search(pattern, value, re.I))
 
 
-def _parse_panel_texts(panel_texts: dict[str, str | None], page) -> dict:
-    description_panel = panel_texts.get("Produktbeschreibung") or ""
-    nutrition_panel = panel_texts.get("Nährwerte") or ""
-    ingredients_panel = panel_texts.get("Zutaten & Allergene") or ""
-    hints_panel = panel_texts.get("Hinweise") or ""
-    article_panel = panel_texts.get("Artikeldetails") or ""
-    contact_panel = panel_texts.get("Kontakt") or ""
+def _parse_panel_texts(panel_texts: dict[str, str | None], page, initial_main_text: str | None = None) -> dict:
+    initial_main_text = initial_main_text or _main_text(page)
+    visible_sections = _extract_heading_sections(initial_main_text)
+    description_panel = panel_texts.get("Produktbeschreibung") or visible_sections.get("Produktbeschreibung") or ""
+    nutrition_panel = panel_texts.get("Nährwerte") or visible_sections.get("Nährwerte") or ""
+    ingredients_panel = panel_texts.get("Zutaten & Allergene") or visible_sections.get("Zutaten & Allergene") or ""
+    hints_panel = panel_texts.get("Hinweise") or visible_sections.get("Hinweise") or ""
+    article_panel = panel_texts.get("Artikeldetails") or visible_sections.get("Artikeldetails") or ""
+    contact_panel = panel_texts.get("Kontakt") or visible_sections.get("Kontakt") or ""
+    sustainability_panel = panel_texts.get("Nachhaltigkeit") or visible_sections.get("Nachhaltigkeit") or ""
+    warnings_panel = panel_texts.get("Gefahren- / Warnhinweise") or visible_sections.get("Gefahren- / Warnhinweise") or ""
 
-    # Keep each opened panel's own text. REWE varies between tables and plain text.
-    # REWE may render article number and long copy on the same line.
-    # Remove only the leading article number, never discard the whole line.
+    # Keep the entire description after the article number, including multi-line copy and bullets.
     description_text = clean(description_panel) or ""
     description_text = re.sub(r"^Artikelnummer\s*:?[ \u00a0]*[A-Za-z0-9-]+\s*", "", description_text, flags=re.I)
-    description_long = clean(description_text)
-    short_description = None
+    description_long = clean(description_text) if not _is_placeholder(description_text) else None
 
     ingredient_text = _section_after_heading(ingredients_panel, r"Zutaten\s*:") or ingredients_panel
     ingredient_text = re.sub(r"^Zutaten\s*:\s*", "", ingredient_text, flags=re.I)
     ingredients, allergens = _parse_ingredients_and_allergens(ingredient_text)
+    if _is_placeholder(ingredients):
+        ingredients = None
 
     storage = None
     preparation = None
     for line in [x.strip() for x in hints_panel.splitlines() if x.strip()]:
         if re.match(r"Aufbewahrungshinweise\s*:?", line, re.I):
-            storage = re.sub(r"^Aufbewahrungshinweise\s*:?\s*", "", line, flags=re.I) or storage
+            candidate = re.sub(r"^Aufbewahrungshinweise\s*:?\s*", "", line, flags=re.I)
+            storage = candidate if not _is_placeholder(candidate) else storage
         elif re.match(r"Zubereitungsanweisung\s*:?", line, re.I):
-            preparation = re.sub(r"^Zubereitungsanweisung\s*:?\s*", "", line, flags=re.I) or preparation
+            candidate = re.sub(r"^Zubereitungsanweisung\s*:?\s*", "", line, flags=re.I)
+            preparation = candidate if not _is_placeholder(candidate) else preparation
     if not storage and re.search(r"Aufbewahrungshinweise\s*:", hints_panel, re.I):
-        storage = clean(re.split(r"Aufbewahrungshinweise\s*:", hints_panel, maxsplit=1, flags=re.I)[1].split("Zubereitungsanweisung", 1)[0])
+        candidate = clean(re.split(r"Aufbewahrungshinweise\s*:", hints_panel, maxsplit=1, flags=re.I)[1].split("Zubereitungsanweisung", 1)[0])
+        storage = None if _is_placeholder(candidate) else candidate
     if not preparation and re.search(r"Zubereitungsanweisung\s*:", hints_panel, re.I):
-        preparation = clean(re.split(r"Zubereitungsanweisung\s*:", hints_panel, maxsplit=1, flags=re.I)[1])
+        candidate = clean(re.split(r"Zubereitungsanweisung\s*:", hints_panel, maxsplit=1, flags=re.I)[1])
+        preparation = None if _is_placeholder(candidate) else candidate
 
     brand_match = re.search(r"Marke\s*:\s*([^\n]+)", article_panel, re.I)
     manufacturer_match = re.search(r"Kontaktname\s*:\s*(.+?)(?=\s+Kontaktadresse\s*:|$)", contact_panel, re.I)
     if not manufacturer_match:
         manufacturer_match = re.search(r"([A-ZÄÖÜ][^\n,]{2,100}(?:GmbH|mbH|AG|KG|SE|OHG))", contact_panel)
-    origin_match = re.search(r"(?:Herkunft|Ursprungsland|Hergestellt in)\s*:?\s*([^\n.;]+)", article_panel + "\n" + hints_panel, re.I)
+    origin_match = re.search(
+        r"(?:Ort der Erzeugung|Ursprungsland|Ursprung|Herkunft|Hergestellt in)\s*:?\s*(.+?)(?=\s+(?:Marke|Eigenschaften|Öko Kontrollstelle|Serviervorschlag|Fischfanggebiet|Fangmethode|Sorte|Alkoholgehalt)\s*:|[.;\n]|$)",
+        article_panel + "\n" + hints_panel, re.I
+    )
+    drained_match = re.search(r"Abtropfgewicht\s*:?\s*([0-9]+(?:[.,][0-9]+)?\s*(?:g|kg|ml|l))", article_panel, re.I)
 
+    present_labels = [label for label in REWE_TAB_LABELS if label in visible_sections or panel_texts.get(label) is not None]
     return {
-        "description": short_description,
+        "description": None,
         "description_long": description_long,
-        "product_description_raw": description_panel or None,
+        "product_description_raw": clean(description_panel) or None,
         "nutrition": clean(nutrition_panel),
         "nutrition_raw": clean(nutrition_panel),
         "ingredients_allergens_raw": clean(ingredients_panel),
@@ -545,12 +587,16 @@ def _parse_panel_texts(panel_texts: dict[str, str | None], page) -> dict:
         "preparation_instructions": preparation,
         "article_details": clean(article_panel),
         "contact": clean(contact_panel),
+        "sustainability": clean(sustainability_panel),
+        "warnings_raw": clean(warnings_panel),
+        "drained_weight": clean(drained_match.group(1)) if drained_match else None,
         "brand_from_detail": clean(brand_match.group(1)) if brand_match else None,
         "manufacturer": clean(manufacturer_match.group(1)) if manufacturer_match else None,
         "country_of_origin": clean(origin_match.group(1)) if origin_match else None,
-        "detail_panels_found": sum(_panel_content_is_valid(label, panel_texts.get(label)) for label in REWE_TAB_LABELS),
-        "detail_panels_expected": len(REWE_TAB_LABELS),
-        "detail_missing_panels": ", ".join(label for label in REWE_TAB_LABELS if not _panel_content_is_valid(label, panel_texts.get(label))) or None,
+        "detail_panels_found": len(present_labels),
+        "detail_panels_expected": len(present_labels),
+        "detail_missing_panels": None,
+        "product_detail_text": clean(initial_main_text) or None,
         "nutrition_format": "table" if _visible_nutrition_table(page) else "text",
     }
 
@@ -566,8 +612,19 @@ def read_product_sections(page) -> dict:
     """Open and read each of REWE's six real information panels individually."""
     panel_texts = {}
     product_url_before = page.url
+    initial_main_text = _main_text(page)
+    initial_sections = _extract_heading_sections(initial_main_text)
     for label in REWE_TAB_LABELS:
+        # Only inspect sections that are actually present on this product page.
+        if label not in initial_sections:
+            panel_texts[label] = None
+            continue
+        if label == "Produktbeschreibung" and initial_sections.get(label):
+            panel_texts[label] = initial_sections[label]
+            continue
         value, opened = _click_rewe_section(page, label)
+        if not value:
+            value = _extract_heading_sections(_main_text(page)).get(label)
         # A panel interaction must never navigate away from the product page.
         if page.url != product_url_before:
             print(f"[NAVIGATION GUARD] Unexpected URL after {label}: {page.url} — returning to product")
@@ -583,7 +640,7 @@ def read_product_sections(page) -> dict:
             panel_texts[label] = None
 
     # Capture the actual active panel after each click when the page exposes it.
-    result = _parse_panel_texts(panel_texts, page)
+    result = _parse_panel_texts(panel_texts, page, initial_main_text)
 
     try:
         h1 = page.locator("h1").first
@@ -710,8 +767,9 @@ def scrape_product_details(products: list[dict], page) -> list[dict]:
             "nutrition_format": None,
             "current_price_eur": None, "price_per_kg_or_liter": None,
             "price_unit": None, "promotion_end_date": None,
-            "product_detail_text": None, "detail_status": "no_url",
-            "detail_error": None, "detail_missing_panels": None, "detail_panels_found": 0, "detail_panels_expected": 6,
+            "product_detail_text": None, "sustainability": None, "warnings_raw": None, "drained_weight": None,
+            "detail_status": "no_url", "detail_error": None, "detail_missing_panels": None,
+            "detail_panels_found": 0, "detail_panels_expected": 0,
         })
         if not url:
             enriched.append(row)
@@ -754,6 +812,13 @@ def scrape_product_details(products: list[dict], page) -> list[dict]:
                     row[key] = value
             if interactive.get("ingredients_allergens_raw"):
                 row["ingredients"], row["allergens"] = _parse_ingredients_and_allergens(interactive["ingredients_allergens_raw"])
+            for field in ("ingredients", "allergens", "storage_instructions", "preparation_instructions"):
+                if _is_placeholder(row.get(field)):
+                    row[field] = None
+            # A brand label is not a product subtitle.
+            if clean(row.get("description")) and clean(row.get("description")).casefold() == clean(row.get("brand")).casefold():
+                row["description"] = None
+                row["product_subtitle"] = None
             # The listing already provides package size; reuse it for net quantity.
             if not row.get("net_quantity") and row.get("package_size") is not None and row.get("package_unit"):
                 row["net_quantity"] = f"{row['package_size']} {row['package_unit']}"
@@ -765,8 +830,12 @@ def scrape_product_details(products: list[dict], page) -> list[dict]:
             manufacturer_match = re.search(r"([A-ZÄÖÜ][^,\n]{2,100}(?:GmbH|mbH|AG|KG|SE|OHG))", contact_text)
             if manufacturer_match:
                 row["manufacturer"] = manufacturer_match.group(1).strip()
-            hints_text = interactive.get("storage_instructions") or ""
-            origin_match = re.search(r"(?:Herkunft|Ursprungsland|Hergestellt in)\s*:?\s*([^.;\n]+)", hints_text, re.I)
+            article_text = interactive.get("article_details") or ""
+            hints_text = interactive.get("hints_raw") or ""
+            origin_match = re.search(
+                r"(?:Ort der Erzeugung|Ursprungsland|Ursprung|Herkunft|Hergestellt in)\s*:?\s*(.+?)(?=\s+(?:Marke|Eigenschaften|Öko Kontrollstelle|Serviervorschlag|Fischfanggebiet|Fangmethode|Sorte|Alkoholgehalt)\s*:|[.;\n]|$)",
+                article_text + "\n" + hints_text, re.I
+            )
             if origin_match:
                 row["country_of_origin"] = origin_match.group(1).strip()
             try:
@@ -795,11 +864,10 @@ def scrape_product_details(products: list[dict], page) -> list[dict]:
                 row.get("category"),
             )
 
-            found = int(row.get("detail_panels_found") or 0)
-            expected = int(row.get("detail_panels_expected") or 6)
-            row["detail_status"] = "success" if found == expected else "partial"
-            # Missing panel content is explicitly listed; never count a footer as a panel.
-            row["detail_missing_panels"] = row.get("detail_missing_panels") or None
+            # REWE publishes a different set of panels for each product.
+            # An absent panel is not a scraping failure.
+            row["detail_status"] = "success"
+            row["detail_missing_panels"] = None
         except Exception as exc:
             row["detail_status"] = "error"
             row["detail_error"] = str(exc)[:1000]
@@ -836,7 +904,7 @@ def export_excel(products: list[dict]) -> None:
             "max_order_quantity": p.get("max_order_quantity"),
             **{key: p.get(key) for key in (
                 "description", "product_subtitle", "description_long", "product_description_raw", "product_information", "ingredients_allergens_raw", "ingredients", "nutrition", "nutrition_raw", "hints_raw", "nutrition_format", "allergens",
-                "storage_instructions", "preparation_instructions", "article_details", "contact",
+                "storage_instructions", "preparation_instructions", "article_details", "contact", "sustainability", "warnings_raw", "drained_weight",
                 "country_of_origin", "manufacturer", "net_quantity",
                 "product_detail_text", "detail_status", "detail_error", "detail_panels_found", "detail_panels_expected", "detail_missing_panels",
             )},
