@@ -315,6 +315,9 @@ def _parse_ingredients_and_allergens(raw: str | None) -> tuple[str | None, str |
         return None, None
     text = clean(raw) or ""
     text = re.sub(r"^Zutaten\s*:\s*", "", text, flags=re.I)
+    # Keep product marketing/production statements out of the parsed ingredient list.
+    # The complete original panel remains preserved in ingredients_allergens_raw.
+    text = re.sub(r"\b\d+\s*g\s+[^.]{0,180}\bsind hergestellt aus\b[^.]*\.?", "", text, flags=re.I)
     allergen_match = re.search(r"\b(Kann\s+(?:Spuren\s+von\s+)?[^.]+(?:enthalten)?\.?)", text, re.I)
     allergens = clean(allergen_match.group(1)) if allergen_match else None
     ingredients = clean(text[:allergen_match.start()]) if allergen_match else clean(text)
