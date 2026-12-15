@@ -20,7 +20,7 @@ sys.path.insert(0, str(BACKEND))
 from app.rewe.scraper import (  # noqa: E402
     REWE_CATEGORY_URLS,
     ReweCatalogScraper,
-    _ensure_chrome_for_testing,
+    _launch_chrome_for_testing,
 )
 
 OUTPUT = Path(__file__).resolve().parent / "output" / "REWE_FULL_PRODUCT_CATALOG.xlsx"
@@ -217,18 +217,13 @@ def scrape_product_details(products: list[dict]) -> list[dict]:
     except ImportError as exc:
         raise RuntimeError("Playwright is required. Install requirements and run playwright install chromium.") from exc
 
-    endpoint = "http://127.0.0.1:9222"
     enriched = []
     with sync_playwright() as pw:
         browser = None
         page = None
         try:
-            try:
-                browser = pw.chromium.connect_over_cdp(endpoint, timeout=5000)
-            except Exception:
-                _ensure_chrome_for_testing(pw, endpoint)
-                browser = pw.chromium.connect_over_cdp(endpoint, timeout=15000)
-            context = browser.contexts[0] if browser.contexts else browser.new_context()
+            browser = _launch_chrome_for_testing(pw)
+            context = browser.new_context(locale="de-DE")
             page = context.new_page()
 
             for index, product in enumerate(products, start=1):
