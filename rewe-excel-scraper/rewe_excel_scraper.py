@@ -36,7 +36,9 @@ DATA_DICTIONARY = {
     "promotion_end_date": "End date of an advertised promotion.",
     "article_details": "Original content from the Artikeldetails section, including product attributes.",
     "contact": "Original contact name and address from the Kontakt section.",
-    "breadcrumb_category": "Full breadcrumb path shown on the product page.",
+    "breadcrumb_category": "Most specific breadcrumb category shown on the product page.",
+    "category_path": "Complete product breadcrumb hierarchy, excluding Shop Startseite.",
+    "product_subtitle": "Short descriptive subtitle displayed directly below the product title.",
     "max_order_quantity": "Maximum order quantity shown on the product page.",
     "detail_panels_found": "Count of the six REWE content sections with non-empty extracted content.",
     "detail_panels_expected": "Number of expected product information panels.",
@@ -405,6 +407,21 @@ def _section_after_heading(text: str, heading_pattern: str) -> str | None:
     return clean(text)
 
 
+def _panel_content_is_valid(label: str, value: str | None) -> bool:
+    if not value or len(value.strip()) < 4:
+        return False
+    checks = {
+        "Produktbeschreibung": r"Artikelnummer|Beschreibung|hergestellt|Produkt",
+        "Nährwerte": r"Nährwerte|Energie|kJ|kcal|Fett|Kohlenhydrate|Eiweiß|Salz",
+        "Zutaten & Allergene": r"Zutaten|Kann Spuren|Allergene|enthalten",
+        "Hinweise": r"Aufbewahrung|Lagerung|Zubereitung|Verwendung|Information",
+        "Artikeldetails": r"Marke|Eigenschaften|Packungsgröße|Sorte|Haltungsform|Ursprung",
+        "Kontakt": r"Kontaktname|Kontaktadresse|GmbH|mbH|AG|KG|Postfach",
+    }
+    pattern = checks.get(label)
+    return bool(pattern and re.search(pattern, value, re.I))
+
+
 def _parse_panel_texts(panel_texts: dict[str, str | None], page) -> dict:
     description_panel = panel_texts.get("Produktbeschreibung") or ""
     nutrition_panel = panel_texts.get("Nährwerte") or ""
@@ -415,10 +432,9 @@ def _parse_panel_texts(panel_texts: dict[str, str | None], page) -> dict:
 
     # Keep each opened panel's own text. REWE varies between tables and plain text.
     description_lines = [x.strip() for x in description_panel.splitlines() if x.strip()]
+    description_lines = [x for x in description_lines if not re.match(r"Artikelnummer\\s*:?", x, re.I)]
     description_long = clean(" ".join(description_lines))
     short_description = None
-    if len(description_lines) > 1:
-        short_description = description_lines[1][:3000]
 
     ingredient_text = _section_after_heading(ingredients_panel, r"Zutaten\s*:") or ingredients_panel
     ingredient_text = re.sub(r"^Zutaten\s*:\s*", "", ingredient_text, flags=re.I)
@@ -457,9 +473,9 @@ def _parse_panel_texts(panel_texts: dict[str, str | None], page) -> dict:
         "brand_from_detail": clean(brand_match.group(1)) if brand_match else None,
         "manufacturer": clean(manufacturer_match.group(1)) if manufacturer_match else None,
         "country_of_origin": clean(origin_match.group(1)) if origin_match else None,
-        "detail_panels_found": sum(bool(panel_texts.get(label)) for label in REWE_TAB_LABELS),
+        "detail_panels_found": sum(_panel_content_is_valid(label, panel_texts.get(label)) for label in REWE_TAB_LABELS),
         "detail_panels_expected": len(REWE_TAB_LABELS),
-        "detail_missing_panels": ", ".join(label for label in REWE_TAB_LABELS if not panel_texts.get(label)) or None,
+        "detail_missing_panels": ", ".join(label for label in REWE_TAB_LABELS if not _panel_content_is_valid(label, panel_texts.get(label))) or None,
         "nutrition_format": "table" if _visible_nutrition_table(page) else "text",
     }
 
@@ -488,27 +504,48 @@ def read_product_sections(page) -> dict:
     result = _parse_panel_texts(panel_texts, page)
 
     try:
-        h1 = page.locator("main h1").first
+        h1 = page.locator("h1").first
         if h1.count():
             result["product_title"] = clean(h1.inner_text(timeout=1500))
     except Exception:
         result["product_title"] = None
 
+    # The short descriptor is outside the six information panels, directly below H1.
     main_text = _main_text(page)
-    article_number = re.search(r"Artikelnummer\s*:?\s*([A-Za-z0-9-]+)", main_text, re.I)
+    lines = [clean(x) for x in main_text.splitlines() if clean(x)]
+    if result.get("product_title") and result["product_title"] in lines:
+        title_index = lines.index(result["product_title"])
+        for candidate in lines[title_index + 1:title_index + 6]:
+            if candidate and not re.search(r"^(?:Marke\\s*:|Konkreter Preis|Standort wählen|Artikelnummer)", candidate, re.I):
+                result["product_subtitle"] = candidate[:3000]
+                result["description"] = candidate[:3000]
+                break
+
+    article_number = re.search(r"Artikelnummer\\s*:?\\s*([A-Za-z0-9-]+)", main_text, re.I)
     result["product_information"] = f"Artikelnummer {article_number.group(1)}" if article_number else None
 
-    # Breadcrumbs: use only links whose href is an actual REWE category path.
+    # Breadcrumbs may be outside <main>; collect links for actual category pages.
     try:
         crumbs = []
-        for anchor in page.locator('main a[href*="/shop/c/"]').all():
+        for anchor in page.locator('a[href*="/shop/"]').all():
+            href = (anchor.get_attribute("href") or "").lower()
             label = clean(anchor.inner_text(timeout=500))
-            if label and label not in crumbs:
-                crumbs.append(label)
+            if not label or "/shop/p/" in href:
+                continue
+            if "/shop/c/" in href or "/shop/category/" in href:
+                if label not in crumbs and label.lower() not in {"shop startseite", "startseite"}:
+                    crumbs.append(label)
+        if not crumbs:
+            for selector in ('nav[aria-label*="breadcrumb" i] a', '[aria-label*="breadcrumb" i] a', '[data-testid*="breadcrumb" i] a'):
+                for anchor in page.locator(selector).all():
+                    label = clean(anchor.inner_text(timeout=500))
+                    if label and label.lower() not in {"shop startseite", "startseite"} and label not in crumbs:
+                        crumbs.append(label)
         if crumbs:
-            result["breadcrumb_category"] = " > ".join(crumbs)
+            result["category_path"] = " > ".join(crumbs)
+            result["breadcrumb_category"] = crumbs[-1]
     except Exception:
-        result["breadcrumb_category"] = None
+        pass
 
     return result
 
@@ -583,11 +620,11 @@ def scrape_product_details(products: list[dict], page) -> list[dict]:
         row = dict(product)
         url = row.get("product_url")
         row.update({
-            "description": None, "description_long": None, "product_description_raw": None, "ingredients": None, "ingredients_allergens_raw": None, "nutrition": None, "nutrition_raw": None, "hints_raw": None,
+            "description": None, "product_subtitle": None, "description_long": None, "product_description_raw": None, "ingredients": None, "ingredients_allergens_raw": None, "nutrition": None, "nutrition_raw": None, "hints_raw": None,
             "allergens": None, "storage_instructions": None,
             "preparation_instructions": None, "country_of_origin": None,
             "manufacturer": None, "net_quantity": None,
-            "article_details": None, "contact": None, "breadcrumb_category": None,
+            "article_details": None, "contact": None, "breadcrumb_category": None, "category_path": None,
             "nutrition_format": None,
             "current_price_eur": None, "price_per_kg_or_liter": None,
             "price_unit": None, "promotion_end_date": None,
@@ -700,6 +737,7 @@ def export_excel(products: list[dict]) -> None:
             "source_category": p.get("source_category") or p.get("category"),
             "source_categories": ", ".join(p.get("source_categories") or []),
             "breadcrumb_category": p.get("breadcrumb_category"),
+            "category_path": p.get("category_path"),
             "catalog_price_raw": p.get("price"),
             "catalog_price_per_package_unit": None,
             "current_price_eur": p.get("current_price_eur"),
@@ -713,7 +751,7 @@ def export_excel(products: list[dict]) -> None:
             "availability": p.get("availability"),
             "max_order_quantity": p.get("max_order_quantity"),
             **{key: p.get(key) for key in (
-                "description", "description_long", "product_description_raw", "product_information", "ingredients_allergens_raw", "ingredients", "nutrition", "nutrition_raw", "hints_raw", "nutrition_format", "allergens",
+                "description", "product_subtitle", "description_long", "product_description_raw", "product_information", "ingredients_allergens_raw", "ingredients", "nutrition", "nutrition_raw", "hints_raw", "nutrition_format", "allergens",
                 "storage_instructions", "preparation_instructions", "article_details", "contact",
                 "country_of_origin", "manufacturer", "net_quantity",
                 "product_detail_text", "detail_status", "detail_error", "detail_panels_found", "detail_panels_expected", "detail_missing_panels",
