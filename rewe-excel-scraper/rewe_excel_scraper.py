@@ -588,7 +588,7 @@ def scrape_product_details(products: list[dict], page) -> list[dict]:
             row.update({key: value for key, value in prices.items() if value is not None})
 
             contact_text = interactive.get("contact") or ""
-            manufacturer_match = re.search(r"([A-ZÄÖÜ][^,\n]{2,100}(?:GmbH|AG|KG|SE|OHG))", contact_text)
+            manufacturer_match = re.search(r"([A-ZÄÖÜ][^,\n]{2,100}(?:GmbH|mbH|AG|KG|SE|OHG))", contact_text)
             if manufacturer_match:
                 row["manufacturer"] = manufacturer_match.group(1).strip()
             hints_text = interactive.get("storage_instructions") or ""
