@@ -20,10 +20,11 @@ sys.path.insert(0, str(BACKEND))
 from app.rewe.scraper import (  # noqa: E402
     REWE_CATEGORY_URLS,
     ReweCatalogScraper,
-    _launch_chrome_for_testing,
+    _find_chrome_for_testing,
 )
 
 OUTPUT = Path(__file__).resolve().parent / "output" / "REWE_FULL_PRODUCT_CATALOG.xlsx"
+BROWSER_PROFILE = Path(__file__).resolve().parent / ".browser_profile"
 DETAIL_DELAY_SECONDS = 0.45
 
 DATA_DICTIONARY = {
@@ -219,12 +220,29 @@ def scrape_product_details(products: list[dict]) -> list[dict]:
 
     enriched = []
     with sync_playwright() as pw:
-        browser = None
+        context = None
         page = None
         try:
-            browser = _launch_chrome_for_testing(pw)
-            context = browser.new_context(locale="de-DE")
-            page = context.new_page()
+            executable = _find_chrome_for_testing(pw)
+            if not executable:
+                raise RuntimeError("Chrome for Testing was not found. Run: python3 -m playwright install chromium")
+            BROWSER_PROFILE.mkdir(parents=True, exist_ok=True)
+            context = pw.chromium.launch_persistent_context(
+                user_data_dir=str(BROWSER_PROFILE),
+                executable_path=executable,
+                headless=False,
+                locale="de-DE",
+                args=["--no-first-run", "--no-default-browser-check", "--no-sandbox",
+                      "--disable-dev-shm-usage", "--disable-gpu",
+                      "--disable-blink-features=AutomationControlled",
+                      "--password-store=basic", "--use-mock-keychain"],
+            )
+            page = context.pages[0] if context.pages else context.new_page()
+            page.goto("https://www.rewe.de/", wait_until="domcontentloaded", timeout=45000)
+            print("\\n[LOGIN] Se abrió REWE en una sesión persistente.")
+            print("[LOGIN] Inicia sesión y configura tu dirección/código postal en esta ventana.")
+            print("[LOGIN] Cuando termines, vuelve a esta Terminal y pulsa ENTER para empezar el scraping.")
+            input("[LOGIN] Esperando tu confirmación: ")
 
             for index, product in enumerate(products, start=1):
                 row = dict(product)
@@ -276,9 +294,9 @@ def scrape_product_details(products: list[dict]) -> list[dict]:
                     page.close()
                 except Exception:
                     pass
-            if browser:
+            if context:
                 try:
-                    browser.close()
+                    context.close()
                 except Exception:
                     pass
     return enriched
