@@ -954,9 +954,15 @@ def scrape_product_details(products: list[dict], page) -> list[dict]:
             )
 
             # REWE publishes a different set of panels for each product.
-            # An absent panel is not a scraping failure.
-            row["detail_status"] = "success"
-            row["detail_missing_panels"] = None
+            # Do not mark a product as successful when no panel control/content was detected.
+            expected_panels = int(row.get("detail_panels_expected") or 0)
+            found_panels = int(row.get("detail_panels_found") or 0)
+            if expected_panels == 0 or found_panels < expected_panels:
+                row["detail_status"] = "partial"
+                if expected_panels == 0:
+                    row["detail_error"] = "No REWE product information panels were detected or opened."
+            else:
+                row["detail_status"] = "success"
         except Exception as exc:
             row["detail_status"] = "error"
             row["detail_error"] = str(exc)[:1000]
