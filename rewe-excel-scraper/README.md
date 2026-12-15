@@ -42,11 +42,13 @@ Use `--limit` only for a test. Omit it for the complete catalog.
 
 The catalog scraper uses REWE Delivery / Lieferservice and the same browser fallback as Bitewise. If REWE requires consent or postcode selection, complete it in the visible Chrome for Testing window. The default postcode is 13353 (Wedding); change it with `--postcode` if needed.
 
-The product-detail phase reuses the authenticated Chrome for Testing CDP session when available. It visits each product URL sequentially and records the result. It never adds products to a basket or checks out.
+The product-detail phase uses the same visible Playwright-controlled Chrome session that you authenticate in at startup. It visits each product URL sequentially, opens the common REWE product tabs (Nährwerte, Zutaten, Allergene, Hinweise, Artikeldetails and Kontakt) and stores each panel separately. It never adds products to a basket or checks out.
 
 ## Notes
 
 - Previously, Bitewise's catalog export contained approximately 11,969 products across 17 configured categories. The live count may change.
-- Product detail fields are extracted when REWE exposes them in structured data or visible page text. Missing fields remain blank; they are not guessed.
+- Product detail fields are extracted from structured data and the individual interactive panels on the product page. Missing fields remain blank; they are not guessed.
+- The actual selling price, displayed unit price (€/kg or €/l) and promotion end date are separate columns. The category is taken from the product-page breadcrumb when available.
+- A test run with `--limit 25` is recommended before the full catalog.
 - A failed product page does not remove that product from the workbook.
 - Be considerate of REWE's service: requests are sequential and delayed. The scraper is intended for personal research/export, not high-frequency crawling.
