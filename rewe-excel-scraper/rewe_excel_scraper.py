@@ -54,7 +54,8 @@ DATA_DICTIONARY = {
     "availability": "Availability signal from the category listing.",
     "description": "Product description from structured data or visible product detail text.",
     "ingredients": "Full ingredients declaration when exposed on the product page.",
-    "nutrition": "Nutrition facts / nutrition table text or structured values.",
+    "nutrition": "Nutrition facts preserved as extracted from REWE, whether displayed as a table or plain text.",
+    "nutrition_format": "Observed rendering format of the REWE nutrition panel (table, text, or text_or_table)."
     "allergens": "Allergen information when available.",
     "storage_instructions": "Storage and preservation instructions (Aufbewahrung/Lagerung).",
     "preparation_instructions": "Preparation or usage instructions (Zubereitung/Verwendung).",
@@ -377,18 +378,18 @@ def click_and_read_section(page, patterns: list[str]) -> str | None:
 
 
 def read_product_sections(page) -> dict:
-    """Read REWE's product tabs in UI order, preserving the initially expanded panel."""
+    """Read REWE's product tabs, starting with the default-open nutrition panel."""
     result = {}
-    # Capture the default-open product information panel before touching any other tab.
+
+    # REWE normally opens Nährwerte by default. Capture it FIRST and do not click
+    # an already-expanded tab, because that would collapse the panel before reading.
+    result["nutrition"] = click_and_read_section(page, [r"^Nährwerte$", r"^Nährwertangaben$"])
+
     result["product_information"] = click_and_read_section(
         page, [r"^Produktinformationen$", r"^Produktinformation$", r"^Produktdetails$",
                r"^Produktbeschreibung$", r"^Produkt$"]
     )
-
-    # REWE's allergens card can sit beside the product information card, not inside
-    # the ingredients card. Read it explicitly before moving through the remaining tabs.
     result["allergens"] = click_and_read_section(page, [r"^Allergene$", r"^Allergenhinweise$"])
-    result["nutrition"] = click_and_read_section(page, [r"^Nährwerte$"])
     result["ingredients"] = click_and_read_section(page, [r"^Zutaten$"])
     result["storage_instructions"] = click_and_read_section(
         page, [r"^Hinweise$", r"^Aufbewahrung$", r"^Aufbewahrungshinweise$"]
@@ -396,7 +397,6 @@ def read_product_sections(page) -> dict:
     result["article_details"] = click_and_read_section(page, [r"^Artikeldetails$"])
     result["contact"] = click_and_read_section(page, [r"^Kontakt$"])
 
-    # Some layouts group ingredients and allergens under one parent card.
     if not result.get("ingredients") or not result.get("allergens"):
         click_and_read_section(page, [r"^Zutaten\s*&\s*Allergene$", r"^Zutaten und Allergene$"])
         if not result.get("ingredients"):
@@ -411,8 +411,6 @@ def read_product_sections(page) -> dict:
     )
     result["preparation_instructions"] = clean(prep.group(1)) if prep else None
 
-    # Preserve the full text of the first-open product information card, and use it
-    # only as a fallback for fields explicitly labelled within that card.
     info = result.get("product_information") or ""
     if info:
         if not result.get("ingredients"):
@@ -421,6 +419,19 @@ def read_product_sections(page) -> dict:
         if not result.get("allergens"):
             m = re.search(r"(?:Allergene|Allergenhinweise)\s*:?\s*(.+?)(?=(?:Zutaten|Nährwerte|Hinweise|Artikeldetails|Kontakt)\s*:|$)", info, re.I)
             result["allergens"] = clean(m.group(1)) if m else None
+
+    # inner_text() preserves values whether REWE renders nutrition as an HTML table or plain text.
+    result["nutrition_format"] = "text_or_table" if result.get("nutrition") else None
+    try:
+        nutrition_trigger = page.get_by_text(re.compile(r"^Nährwerte$", re.I), exact=True).first
+        if nutrition_trigger.count():
+            controls = nutrition_trigger.get_attribute("aria-controls")
+            if controls:
+                panel = page.locator("#" + controls)
+                if panel.count():
+                    result["nutrition_format"] = "table" if panel.locator("table").count() else "text"
+    except Exception:
+        pass
 
     result["breadcrumb_category"] = None
     breadcrumb_selectors = [
@@ -514,6 +525,7 @@ def scrape_product_details(products: list[dict], page) -> list[dict]:
             "preparation_instructions": None, "country_of_origin": None,
             "manufacturer": None, "net_quantity": None,
             "article_details": None, "contact": None, "breadcrumb_category": None,
+            "nutrition_format": None,
             "current_price_eur": None, "price_per_kg_or_liter": None,
             "price_unit": None, "promotion_end_date": None,
             "product_detail_text": None, "detail_status": "no_url",
@@ -631,7 +643,7 @@ def export_excel(products: list[dict]) -> None:
             "availability": p.get("availability"),
             "max_order_quantity": p.get("max_order_quantity"),
             **{key: p.get(key) for key in (
-                "description", "product_information", "ingredients", "nutrition", "allergens",
+                "description", "product_information", "ingredients", "nutrition", "nutrition_format", "allergens",
                 "storage_instructions", "preparation_instructions", "article_details", "contact",
                 "country_of_origin", "manufacturer", "net_quantity",
                 "product_detail_text", "detail_status", "detail_error", "detail_panels_found", "detail_panels_expected", "detail_missing_panels",
