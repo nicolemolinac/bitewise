@@ -31,6 +31,13 @@ DETAIL_DELAY_SECONDS = 0.45
 
 DATA_DICTIONARY = {
     "product_id": "REWE product identifier / SKU extracted from the product URL or structured data.",
+    "current_price_eur": "Actual selling price in EUR from the product page; blank if not confidently detected.",
+    "price_per_kg_or_liter": "Displayed REWE unit price, separate from the selling price.",
+    "promotion_end_date": "End date of an advertised promotion.",
+    "article_details": "Text from the interactive Artikeldetails panel.",
+    "contact": "Text from the interactive Kontakt panel.",
+    "breadcrumb_category": "Full breadcrumb path shown on the product page.",
+    "max_order_quantity": "Maximum order quantity shown on the product page.",
     "product_name": "Visible product title from the category listing.",
     "brand": "Brand, when provided by REWE.",
     "category": "REWE category slug from the configured category URL.",
@@ -408,9 +415,29 @@ def scrape_product_details(products: list[dict], page) -> list[dict]:
                     row[key] = value
             row.update({key: value for key, value in prices.items() if value is not None})
 
-            # Never keep the generic "bonus" slug when the product page exposes breadcrumbs.
+            contact_text = interactive.get("contact") or ""
+            manufacturer_match = re.search(r"([A-ZÄÖÜ][^,\n]{2,100}(?:GmbH|AG|KG|SE|OHG))", contact_text)
+            if manufacturer_match:
+                row["manufacturer"] = manufacturer_match.group(1).strip()
+            hints_text = interactive.get("storage_instructions") or ""
+            origin_match = re.search(r"(?:Herkunft|Ursprungsland|Hergestellt in)\s*:?\s*([^.;\n]+)", hints_text, re.I)
+            if origin_match:
+                row["country_of_origin"] = origin_match.group(1).strip()
+            try:
+                page_text = page.locator("main").inner_text(timeout=1500)
+                max_qty = re.search(r"(?:maximal|max\.? Menge|höchstens)\s*(\d+)\s*(?:Stück|Stk\.?|Packungen)?", page_text, re.I)
+                row["max_order_quantity"] = int(max_qty.group(1)) if max_qty else None
+                if re.search(r"ausverkauft|nicht verfügbar|derzeit nicht lieferbar", page_text, re.I):
+                    row["availability"] = "unavailable"
+                elif re.search(r"In den Warenkorb|Warenkorb hinzufügen", page_text, re.I):
+                    row["availability"] = "available"
+            except Exception:
+                pass
+
+            # Use the final breadcrumb item as the actual product category.
             if row.get("breadcrumb_category"):
-                row["category"] = row["breadcrumb_category"]
+                crumbs = [part.strip() for part in re.split(r"\\s*(?:>|›|/)\\s*", row["breadcrumb_category"]) if part.strip()]
+                row["category"] = crumbs[-1] if crumbs else row["category"]
 
             # Parse the full product description from the product header if JSON-LD/meta is generic.
             if not row.get("description"):
@@ -445,7 +472,7 @@ def export_excel(products: list[dict]) -> None:
             "breadcrumb_category": p.get("breadcrumb_category"),
             "catalog_price_raw": p.get("price"),
             "catalog_price_per_package_unit": p.get("price_per_unit"),
-            "current_price_eur": p.get("current_price_eur") or p.get("price"),
+            "current_price_eur": p.get("current_price_eur"),
             "price_per_kg_or_liter": p.get("price_per_kg_or_liter"),
             "price_unit": p.get("price_unit"),
             "promotion_end_date": p.get("promotion_end_date"),
