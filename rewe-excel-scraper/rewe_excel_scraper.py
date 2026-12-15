@@ -107,7 +107,7 @@ DATA_DICTIONARY = {
     "ingredients": "Ingredients declaration parsed from the combined Zutaten & Allergene section; raw text is preserved separately.",
     "nutrition": "Nutrition facts preserved as extracted from REWE, whether displayed as a table or plain text.",
     "nutrition_format": "Observed rendering format of the REWE nutrition panel (table, text, or text_or_table).",
-    "allergens": "Allergen information when available.",
+    "allergens": "Declared EU allergen categories and REWE precautionary trace statements; original source text is preserved separately.",
     "storage_instructions": "Storage and preservation instructions (Aufbewahrung/Lagerung).",
     "preparation_instructions": "Preparation or usage instructions (Zubereitung/Verwendung).",
     "country_of_origin": "Country or origin information.",
@@ -348,7 +348,7 @@ def scrape_catalog(postcode: str, limit: int | None, page) -> list[dict]:
 
 
 REWE_TAB_LABELS = [
-    "Produktbeschreibung", "Nährwerte", "Zutaten & Allergene",
+    "Produktbeschreibung", "Nährwerte", "Zutaten & Allergene", "Inhaltsstoffe",
     "Hinweise", "Artikeldetails", "Kontakt", "Nachhaltigkeit",
     "Gefahren- / Warnhinweise",
 ]
@@ -393,25 +393,91 @@ def _extract_heading_sections(text: str | None) -> dict[str, str | None]:
 def _is_placeholder(value: str | None) -> bool:
     if not value:
         return True
-    return (clean(value) or "").strip().casefold() in {"/", "//", "/ /", "ready", "n/a", "k. a."}
+    return (clean(value) or "").strip().casefold() in {"/", "//", "/ /", "ready", "bereit", "n/a", "k. a."}
 
 
 def _parse_ingredients_and_allergens(raw: str | None) -> tuple[str | None, str | None]:
+    """Preserve ingredients while extracting declared allergens and precautionary traces."""
     if not raw:
         return None, None
     text = clean(raw) or ""
     text = re.sub(r"^Zutaten\s*:\s*", "", text, flags=re.I)
-    # Keep product marketing/production statements out of the parsed ingredient list.
-    # The complete original panel remains preserved in ingredients_allergens_raw.
     text = re.sub(r"\b\d+\s*g\s+[^.]{0,180}\bsind hergestellt aus\b[^.]*\.?", "", text, flags=re.I)
-    allergen_match = re.search(r"\b(Kann\s+(?:Spuren\s+von\s+)?[^.]+(?:enthalten)?\.?)", text, re.I)
-    allergens = clean(allergen_match.group(1)) if allergen_match else None
-    ingredients = clean(text[:allergen_match.start()]) if allergen_match else clean(text)
-    if not allergens:
-        # REWE also marks allergens by uppercase emphasis inside the ingredient list.
-        emphasized = re.findall(r"(?<![A-Za-zÄÖÜäöüß])([A-ZÄÖÜ]{3,}(?:[- ][A-ZÄÖÜ]{2,})*)(?![A-Za-zÄÖÜäöüß])", text)
-        allergens = clean(", ".join(dict.fromkeys(emphasized))) if emphasized else None
+
+    allergen_parts: list[str] = []
+    explicit = re.search(r"\bAllergene\s*:\s*(.*?)(?=\s+Zutaten\s*:|$)", text, re.I)
+    if explicit:
+        allergen_parts.append(clean(explicit.group(1)) or "")
+        text = text[:explicit.start()] + " " + text[explicit.end():]
+
+    precaution = re.search(
+        r"\bKann\s+(?:Spuren\s+von\s+|enthalten\s*:?)?(.+?)(?=\)\s*\.?|\.?\s*$)",
+        text, re.I
+    )
+    if precaution:
+        phrase = clean(precaution.group(0))
+        if phrase:
+            allergen_parts.append(phrase.rstrip("). "))
+        text = text[:precaution.start()] + " " + text[precaution.end():]
+
+    # REWE emphasizes allergens in uppercase inside the ingredients declaration.
+    # Map only known EU allergen families; do not treat every uppercase ingredient as an allergen.
+    tokens = re.findall(r"[A-ZÄÖÜ][A-ZÄÖÜ0-9ÄÖÜß-]{2,}", text)
+    rules = [
+        ("Glutenhaltiges Getreide", ("WEIZEN", "ROGGEN", "GERSTE", "HAFER", "DINKEL", "KAMUT", "GLUTEN")),
+        ("Krebstiere", ("KREBSTIER",)),
+        ("Eier", ("HÜHNEREI", "TROCKENEI", "EIGELB", "EIWEISS", "EIER")),
+        ("Fisch", ("FISCH", "THUNFISCH", "SEELACHS")),
+        ("Erdnüsse", ("ERDNUSS",)),
+        ("Soja", ("SOJA",)),
+        ("Milch", ("MILCH", "MOLKE", "LACTOSE", "KASEIN")),
+        ("Schalenfrüchte", ("MANDEL", "HASELNUSS", "WALNUSS", "CASHEW", "PECAN", "PARANUSS", "PISTAZIE", "MACADAMIA")),
+        ("Sellerie", ("SELLERIE",)),
+        ("Senf", ("SENF",)),
+        ("Sesam", ("SESAM",)),
+        ("Schwefeldioxid und Sulfite", ("SCHWEFELDIOXID", "SULFIT")),
+        ("Lupinen", ("LUPINE",)),
+        ("Weichtiere", ("WEICHTIER", "MUSCHEL", "TINTENFISCH")),
+    ]
+    detected = []
+    upper_tokens = [token.upper() for token in tokens]
+    for category, aliases in rules:
+        if any(alias in token for alias in aliases for token in upper_tokens):
+            detected.append(category)
+
+    allergens = clean("; ".join(dict.fromkeys([*detected, *[x for x in allergen_parts if x]]))) or None
+    ingredients = clean(text)
     return ingredients, allergens
+
+
+def _extract_manufacturer(contact_text: str | None) -> str | None:
+    if not contact_text:
+        return None
+    match = re.search(
+        r"(?:Kontaktname|Abfüller)\s*:\s*(.*?)(?=\s+(?:Kontaktadresse|Abfüller-Adresse)\s*:|$)",
+        contact_text, re.I
+    )
+    if not match:
+        match = re.search(r"([A-ZÄÖÜ][^,\n]{2,120}?(?:GmbH|mbH|AG|KG|KGaA|SE|OHG))", contact_text)
+    if not match:
+        return None
+    value = clean(match.group(1)) or ""
+    value = re.sub(r"\s*&\s*$", "", value).strip(" ;,")
+    return value or None
+
+
+def _extract_country_of_origin(article_text: str | None, hints_text: str | None = None) -> str | None:
+    source = " ".join(x for x in (article_text, hints_text) if x)
+    match = re.search(
+        r"(?:Ort der Erzeugung|Ursprungsland|Ursprung|Herkunft|Hergestellt in)\s*:?\s*(.+?)(?=\s+(?:Marke|Eigenschaften|Öko Kontrollstelle|Serviervorschlag|Fischfanggebiet|Fangmethode|Sorte|Alkoholgehalt)\b|[.;]|$)",
+        source, re.I
+    )
+    if not match:
+        return None
+    value = clean(match.group(1)) or ""
+    if "EU-/Nicht-EU-Landwirtschaft".casefold() not in value.casefold():
+        value = re.sub(r"\s+Landwirtschaft$", "", value, flags=re.I)
+    return value or None
 
 
 def _click_rewe_section(page, label: str):
@@ -517,7 +583,8 @@ def _panel_content_is_valid(label: str, value: str | None) -> bool:
         "Zutaten & Allergene": r"Zutaten|Kann Spuren|Allergene|enthalten",
         "Hinweise": r"Aufbewahrung|Lagerung|Zubereitung|Verwendung|Information",
         "Artikeldetails": r"Marke|Eigenschaften|Packungsgröße|Sorte|Haltungsform|Ursprung",
-        "Kontakt": r"Kontaktname|Kontaktadresse|GmbH|mbH|AG|KG|Postfach",
+        "Kontakt": r"Kontaktname|Kontaktadresse|Abfüller|Abfüller-Adresse|GmbH|mbH|AG|KG|Postfach",
+        "Inhaltsstoffe": r"Inhaltsstoffe|Tenside|Bleichmittel|Enzyme",
     }
     pattern = checks.get(label)
     return bool(pattern and re.search(pattern, value, re.I))
@@ -528,7 +595,8 @@ def _parse_panel_texts(panel_texts: dict[str, str | None], page, initial_main_te
     visible_sections = _extract_heading_sections(initial_main_text)
     description_panel = panel_texts.get("Produktbeschreibung") or visible_sections.get("Produktbeschreibung") or ""
     nutrition_panel = panel_texts.get("Nährwerte") or visible_sections.get("Nährwerte") or ""
-    ingredients_panel = panel_texts.get("Zutaten & Allergene") or visible_sections.get("Zutaten & Allergene") or ""
+    ingredients_panel = (panel_texts.get("Zutaten & Allergene") or visible_sections.get("Zutaten & Allergene")
+                         or panel_texts.get("Inhaltsstoffe") or visible_sections.get("Inhaltsstoffe") or "")
     hints_panel = panel_texts.get("Hinweise") or visible_sections.get("Hinweise") or ""
     article_panel = panel_texts.get("Artikeldetails") or visible_sections.get("Artikeldetails") or ""
     contact_panel = panel_texts.get("Kontakt") or visible_sections.get("Kontakt") or ""
@@ -563,13 +631,8 @@ def _parse_panel_texts(panel_texts: dict[str, str | None], page, initial_main_te
         preparation = None if _is_placeholder(candidate) else candidate
 
     brand_match = re.search(r"Marke\s*:\s*([^\n]+)", article_panel, re.I)
-    manufacturer_match = re.search(r"Kontaktname\s*:\s*(.+?)(?=\s+Kontaktadresse\s*:|$)", contact_panel, re.I)
-    if not manufacturer_match:
-        manufacturer_match = re.search(r"([A-ZÄÖÜ][^\n,]{2,100}(?:GmbH|mbH|AG|KG|SE|OHG))", contact_panel)
-    origin_match = re.search(
-        r"(?:Ort der Erzeugung|Ursprungsland|Ursprung|Herkunft|Hergestellt in)\s*:?\s*(.+?)(?=\s+(?:Marke|Eigenschaften|Öko Kontrollstelle|Serviervorschlag|Fischfanggebiet|Fangmethode|Sorte|Alkoholgehalt|Landwirtschaft)\b|[.;\n]|$)",
-        article_panel + "\n" + hints_panel, re.I
-    )
+    manufacturer = _extract_manufacturer(contact_panel)
+    country_of_origin = _extract_country_of_origin(article_panel, hints_panel)
     net_match = re.search(r"(?:Nettofüllmenge|Füllmenge)\s*:?\s*([0-9]+(?:[.,][0-9]+)?\s*(?:g|kg|ml|l|Stück))", article_panel, re.I)
     drained_match = re.search(r"Abtropfgewicht\s*:?\s*([0-9]+(?:[.,][0-9]+)?\s*(?:g|kg|ml|l))", article_panel, re.I)
 
@@ -593,8 +656,8 @@ def _parse_panel_texts(panel_texts: dict[str, str | None], page, initial_main_te
         "net_quantity": clean(net_match.group(1)) if net_match else None,
         "drained_weight": clean(drained_match.group(1)) if drained_match else None,
         "brand_from_detail": clean(brand_match.group(1)) if brand_match else None,
-        "manufacturer": clean(manufacturer_match.group(1)) if manufacturer_match else None,
-        "country_of_origin": clean(origin_match.group(1)) if origin_match else None,
+        "manufacturer": manufacturer,
+        "country_of_origin": country_of_origin,
         "detail_panels_found": len(present_labels),
         "detail_panels_expected": len(present_labels),
         "detail_missing_panels": None,
@@ -817,6 +880,12 @@ def scrape_product_details(products: list[dict], page) -> list[dict]:
             for field in ("ingredients", "allergens", "storage_instructions", "preparation_instructions"):
                 if _is_placeholder(row.get(field)):
                     row[field] = None
+            # Exclude REWE's global footer from the fallback page-text field.
+            if row.get("product_detail_text"):
+                row["product_detail_text"] = re.split(
+                    r"Das Produktdesign kann von der Abbildung abweichen\.|Dein REWE Newsletter|Angebote im Markt",
+                    row["product_detail_text"], maxsplit=1, flags=re.I
+                )[0].strip() or None
             # A brand label is not a product subtitle.
             if clean(row.get("description")) and clean(row.get("description")).casefold() == clean(row.get("brand")).casefold():
                 row["description"] = None
@@ -829,17 +898,14 @@ def scrape_product_details(products: list[dict], page) -> list[dict]:
                 row["current_price_eur"] = None
 
             contact_text = interactive.get("contact") or ""
-            manufacturer_match = re.search(r"([A-ZÄÖÜ][^,\n]{2,100}(?:GmbH|mbH|AG|KG|SE|OHG))", contact_text)
-            if manufacturer_match:
-                row["manufacturer"] = manufacturer_match.group(1).strip()
+            manufacturer = _extract_manufacturer(contact_text)
+            if manufacturer:
+                row["manufacturer"] = manufacturer
             article_text = interactive.get("article_details") or ""
             hints_text = interactive.get("hints_raw") or ""
-            origin_match = re.search(
-                r"(?:Ort der Erzeugung|Ursprungsland|Ursprung|Herkunft|Hergestellt in)\s*:?\s*(.+?)(?=\s+(?:Marke|Eigenschaften|Öko Kontrollstelle|Serviervorschlag|Fischfanggebiet|Fangmethode|Sorte|Alkoholgehalt|Landwirtschaft)\s*:|[.;\n]|$)",
-                article_text + "\n" + hints_text, re.I
-            )
-            if origin_match:
-                row["country_of_origin"] = origin_match.group(1).strip()
+            country_of_origin = _extract_country_of_origin(article_text, hints_text)
+            if country_of_origin:
+                row["country_of_origin"] = country_of_origin
             try:
                 page_text = page.locator("main").inner_text(timeout=1500)
                 max_qty = re.search(r"(?:Maximale Bestellmenge|maximal|max\.? Menge|höchstens)\s*:?\s*(\d+)\s*(?:Stück|Stk\.?|Packungen)?", page_text, re.I)
