@@ -38,6 +38,8 @@ DATA_DICTIONARY = {
     "contact": "Text from the interactive Kontakt panel.",
     "breadcrumb_category": "Full breadcrumb path shown on the product page.",
     "max_order_quantity": "Maximum order quantity shown on the product page.",
+    "detail_panels_found": "Count of interactive product information panels successfully extracted.",
+    "detail_panels_expected": "Number of expected product information panels.",
     "product_name": "Visible product title from the category listing.",
     "brand": "Brand, when provided by REWE.",
     "category": "Product category from the final breadcrumb item when available.",
@@ -340,32 +342,65 @@ def read_product_sections(page) -> dict:
 
 
 def extract_price_signals(page) -> dict:
-    """Separate the actual shelf price from the unit-price label and promotion text."""
+    """Separate shelf price from unit price; never label €/kg as the package selling price."""
+    result = {
+        "current_price_eur": None, "price_per_kg_or_liter": None,
+        "price_unit": None, "promotion_end_date": None,
+    }
+    try:
+        html = page.content()
+        soup = BeautifulSoup(html, "html.parser")
+        structured = product_structured_data(soup)
+        offers = structured.get("offers") or {}
+        if isinstance(offers, list):
+            offers = offers[0] if offers else {}
+        if isinstance(offers, dict) and offers.get("price") is not None:
+            result["current_price_eur"] = float(str(offers["price"]).replace(",", "."))
+        if result["current_price_eur"] is None:
+            meta = soup.select_one('meta[itemprop="price"], meta[property="product:price:amount"]')
+            if meta and meta.get("content"):
+                result["current_price_eur"] = float(meta["content"].replace(",", "."))
+    except Exception:
+        pass
+
     try:
         text = page.locator("body").inner_text(timeout=4000)
     except Exception:
-        return {}
-    # REWE displays the shelf price close to the product title; unit price is explicitly per kg/l.
-    unit_match = re.search(r"(?:1\s*(?:kg|l)\s*=\s*)?(\d+[,.]\d{2})\s*€\s*/\s*(kg|l|100\s*g|100\s*ml)", text, re.I)
-    current = None
-    title_area = text[:3500]
-    matches = list(re.finditer(r"(?<!\d)(\d+[,.]\d{2})\s*€", title_area))
-    if matches:
-        # Prefer the first price in the product header; skip an obvious unit-price expression.
-        for match in matches:
-            prefix = title_area[max(0, match.start()-30):match.start()]
-            suffix = title_area[match.end():match.end()+18]
-            if not re.search(r"/\s*$", prefix) and not re.match(r"\s*/\s*(?:kg|l)", suffix, re.I):
-                current = float(match.group(1).replace(",", "."))
-                break
+        return result
+
+    # Handles both "1 kg = 5,31 €" and "5,31 €/kg".
+    unit_patterns = [
+        r"1\s*(kg|l)\s*=\s*(\d+[,.]\d{2})\s*€",
+        r"(\d+[,.]\d{2})\s*€\s*/\s*(kg|l|100\s*g|100\s*ml)",
+        r"(\d+[,.]\d{2})\s*€\s*(?:pro|je)\s*(kg|l)",
+    ]
+    for pattern in unit_patterns:
+        m = re.search(pattern, text, re.I)
+        if m:
+            if pattern.startswith("1"):
+                result["price_unit"] = m.group(1).lower()
+                result["price_per_kg_or_liter"] = float(m.group(2).replace(",", "."))
+            else:
+                result["price_per_kg_or_liter"] = float(m.group(1).replace(",", "."))
+                result["price_unit"] = m.group(2).lower().replace(" ", "")
+            break
+
+    if result["current_price_eur"] is None:
+        try:
+            header = page.locator("main").inner_text(timeout=1500)[:1800]
+        except Exception:
+            header = text[:1800]
+        for m in re.finditer(r"(?<!\d)(\d+[,.]\d{2})\s*€", header):
+            context = header[max(0, m.start()-45):m.end()+45]
+            if re.search(r"(?:1\s*(?:kg|l)\s*=|/\s*(?:kg|l)|(?:pro|je)\s*(?:kg|l))", context, re.I):
+                continue
+            result["current_price_eur"] = float(m.group(1).replace(",", "."))
+            break
+
     promo = re.search(r"(?:Angebot|Im Angebot)\s+bis\s+(\d{1,2}\.\d{1,2}\.\d{4})", text, re.I)
-    unit_price = float(unit_match.group(1).replace(",", ".")) if unit_match else None
-    return {
-        "current_price_eur": current,
-        "price_per_kg_or_liter": unit_price,
-        "price_unit": unit_match.group(2).lower().replace(" ", "") if unit_match else None,
-        "promotion_end_date": promo.group(1) if promo else None,
-    }
+    result["promotion_end_date"] = promo.group(1) if promo else None
+    return result
+
 
 def scrape_product_details(products: list[dict], page) -> list[dict]:
     enriched = []
@@ -452,11 +487,12 @@ def scrape_product_details(products: list[dict], page) -> list[dict]:
                 except Exception:
                     pass
 
-            found = sum(bool(row.get(k)) for k in (
-                "description", "ingredients", "nutrition", "allergens",
-                "storage_instructions", "article_details", "contact",
-            ))
-            row["detail_status"] = "success" if found >= 3 else "partial"
+            required_panels = ("nutrition", "ingredients", "allergens",
+                               "storage_instructions", "article_details", "contact")
+            found = sum(bool(row.get(k)) for k in required_panels)
+            row["detail_status"] = "success" if found >= 4 else "partial"
+            row["detail_panels_found"] = found
+            row["detail_panels_expected"] = len(required_panels)
         except Exception as exc:
             row["detail_status"] = "error"
             row["detail_error"] = str(exc)[:1000]
@@ -492,7 +528,7 @@ def export_excel(products: list[dict]) -> None:
                 "description", "ingredients", "nutrition", "allergens",
                 "storage_instructions", "preparation_instructions", "article_details", "contact",
                 "country_of_origin", "manufacturer", "net_quantity",
-                "product_detail_text", "detail_status", "detail_error",
+                "product_detail_text", "detail_status", "detail_error", "detail_panels_found", "detail_panels_expected",
             )},
         })
     df = pd.DataFrame(rows)
