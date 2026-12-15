@@ -40,9 +40,9 @@ DATA_DICTIONARY = {
     "max_order_quantity": "Maximum order quantity shown on the product page.",
     "product_name": "Visible product title from the category listing.",
     "brand": "Brand, when provided by REWE.",
-    "category": "REWE category slug from the configured category URL.",
-    "price_eur": "Current localized delivery price in EUR.",
-    "price_per_unit": "Price divided by parsed package size where available; source value is retained as available.",
+    "category": "Product category from the final breadcrumb item when available.",
+    "catalog_price_raw": "Raw price field returned by REWE category data; not assumed to be the shelf price.",
+    "catalog_price_per_package_unit": "Raw catalog price divided by parsed package size; diagnostic only, not the displayed €/kg price.",
     "package_size": "Parsed package quantity from the listing.",
     "package_unit": "Normalized package unit (g, ml, unit, etc.).",
     "product_url": "Direct REWE product detail URL.",
@@ -436,7 +436,7 @@ def scrape_product_details(products: list[dict], page) -> list[dict]:
 
             # Use the final breadcrumb item as the actual product category.
             if row.get("breadcrumb_category"):
-                crumbs = [part.strip() for part in re.split(r"\\s*(?:>|›|/)\\s*", row["breadcrumb_category"]) if part.strip()]
+                crumbs = [part.strip() for part in re.split(r"\s*(?:>|›|/)\s*", row["breadcrumb_category"]) if part.strip()]
                 row["category"] = crumbs[-1] if crumbs else row["category"]
 
             # Parse the full product description from the product header if JSON-LD/meta is generic.
@@ -481,6 +481,7 @@ def export_excel(products: list[dict]) -> None:
             "product_url": p.get("product_url"),
             "image_url": p.get("image_url"),
             "availability": p.get("availability"),
+            "max_order_quantity": p.get("max_order_quantity"),
             **{key: p.get(key) for key in (
                 "description", "ingredients", "nutrition", "allergens",
                 "storage_instructions", "preparation_instructions", "article_details", "contact",
