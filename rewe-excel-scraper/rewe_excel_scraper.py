@@ -48,13 +48,17 @@ DATA_DICTIONARY = {
     "source_category": "Category URL slug from which the product was collected.",
     "source_categories": "All category source slugs where the product was discovered.",
     "catalog_price_raw": "Raw price field returned by REWE category data; not assumed to be the shelf price.",
-    "catalog_price_per_package_unit": "Raw catalog price divided by parsed package size; diagnostic only, not the displayed €/kg price.",
+    "catalog_price_per_package_unit": "Reserved field; left blank unless REWE explicitly supplies a package price distinct from €/kg or €/l.",
     "package_size": "Parsed package quantity from the listing.",
     "package_unit": "Normalized package unit (g, ml, unit, etc.).",
     "product_url": "Direct REWE product detail URL.",
     "image_url": "Product image URL, when available.",
     "availability": "Availability signal from the category listing.",
-    "description": "Product description from structured data or visible product detail text.",
+    "description": "Short visible product subtitle from the REWE product page.",
+    "description_long": "Long-form product description and marketing copy from Produktbeschreibung.",
+    "product_description_raw": "Raw Produktbeschreibung section, including the REWE article number.",
+    "nutrition_raw": "Original rendered Nährwerte section text.",
+    "hints_raw": "Original Hinweise section, including storage and preparation instructions.",
     "ingredients_allergens_raw": "Complete original text from REWE's combined Zutaten & Allergene section.",
     "ingredients": "Ingredients declaration parsed from the combined Zutaten & Allergene section; raw text is preserved separately.",
     "nutrition": "Nutrition facts preserved as extracted from REWE, whether displayed as a table or plain text.",
@@ -308,8 +312,8 @@ def _parse_ingredients_and_allergens(raw: str | None) -> tuple[str | None, str |
     if not raw:
         return None, None
     text = clean(raw) or ""
-    text = re.sub(r"^Zutaten\\s*:\\s*", "", text, flags=re.I)
-    allergen_match = re.search(r"\\b(Kann\\s+(?:Spuren\\s+von\\s+)?[^.]+(?:enthalten)?\\.?)", text, re.I)
+    text = re.sub(r"^Zutaten\s*:\s*", "", text, flags=re.I)
+    allergen_match = re.search(r"\b(Kann\s+(?:Spuren\s+von\s+)?[^.]+(?:enthalten)?\.?)", text, re.I)
     allergens = clean(allergen_match.group(1)) if allergen_match else None
     ingredients = clean(text[:allergen_match.start()]) if allergen_match else clean(text)
     return ingredients, allergens
@@ -317,22 +321,22 @@ def _parse_ingredients_and_allergens(raw: str | None) -> tuple[str | None, str |
 
 def _extract_rewe_sections(text: str) -> dict:
     """Split REWE's rendered detail page using the real headings present in its text."""
-    lines = [re.sub(r"\\s+", " ", line).strip() for line in text.replace("\\r", "").splitlines()]
+    lines = [re.sub(r"\s+", " ", line).strip() for line in text.replace("\r", "").splitlines()]
     lines = [line for line in lines if line]
     # The last exact Kontakt heading is the end of the six-tab navigation.
     contact_nav = _line_index(lines, r"Kontakt")
     content = lines[contact_nav + 1:] if contact_nav >= 0 else lines
 
-    ingredient_idx = _line_index(content, r"Zutaten\\s*:")
-    storage_idx = _line_index(content, r"Aufbewahrungshinweise\\s*:")
-    prep_idx = _line_index(content, r"(?:Zubereitungsanweisung|Zubereitungshinweise)\\s*:")
-    information_idx = _line_index(content, r"Information\\s*:")
-    brand_idx = _line_index(content, r"Marke\\s*:")
-    contact_idx = _line_index(content, r"Kontaktname\\s*:")
+    ingredient_idx = _line_index(content, r"Zutaten\s*:")
+    storage_idx = _line_index(content, r"Aufbewahrungshinweise\s*:")
+    prep_idx = _line_index(content, r"(?:Zubereitungsanweisung|Zubereitungshinweise)\s*:")
+    information_idx = _line_index(content, r"Information\s*:")
+    brand_idx = _line_index(content, r"Marke\s*:")
+    contact_idx = _line_index(content, r"Kontaktname\s*:")
     max_idx = _line_index(content, r"Maximale Bestellmenge.*")
 
     nutrition_end = ingredient_idx if ingredient_idx >= 0 else next(
-        (i for i, line in enumerate(content) if re.match(r"(?:Aufbewahrungshinweise|Marke|Kontaktname)\\s*:", line, re.I)),
+        (i for i, line in enumerate(content) if re.match(r"(?:Aufbewahrungshinweise|Marke|Kontaktname)\s*:", line, re.I)),
         len(content),
     )
     nutrition = clean(" ".join(content[:nutrition_end])) if nutrition_end > 0 else None
@@ -370,7 +374,7 @@ def _extract_rewe_sections(text: str) -> dict:
         contact = clean(" ".join(content[contact_idx:max_idx if max_idx > contact_idx else len(content)]))
 
     article_number_idx = next((i for i, line in enumerate(lines)
-                               if re.match(r"Artikelnummer\\s*: ?[A-Za-z0-9-]+", line, re.I)), -1)
+                               if re.match(r"Artikelnummer\s*:?[\s]*[A-Za-z0-9-]+", line, re.I)), -1)
     nutrition_tab_idx = _line_index(lines, r"Nährwerte", max(0, article_number_idx + 1))
     description_long = product_description_raw = None
     if article_number_idx >= 0:
@@ -403,7 +407,7 @@ def read_product_sections(page) -> dict:
     except Exception:
         result["product_title"] = None
 
-    article_number = re.search(r"Artikelnummer\\s*: ?([A-Za-z0-9-]+)", main_text, re.I)
+    article_number = re.search(r"Artikelnummer\s*:?[\s]*([A-Za-z0-9-]+)", main_text, re.I)
     result["product_information"] = f"Artikelnummer {article_number.group(1)}" if article_number else None
 
     try:
@@ -528,7 +532,7 @@ def scrape_product_details(products: list[dict], page) -> list[dict]:
         row = dict(product)
         url = row.get("product_url")
         row.update({
-            "description": None, "ingredients": None, "ingredients_allergens_raw": None, "nutrition": None,
+            "description": None, "description_long": None, "product_description_raw": None, "ingredients": None, "ingredients_allergens_raw": None, "nutrition": None, "nutrition_raw": None, "hints_raw": None,
             "allergens": None, "storage_instructions": None,
             "preparation_instructions": None, "country_of_origin": None,
             "manufacturer": None, "net_quantity": None,
@@ -537,7 +541,7 @@ def scrape_product_details(products: list[dict], page) -> list[dict]:
             "current_price_eur": None, "price_per_kg_or_liter": None,
             "price_unit": None, "promotion_end_date": None,
             "product_detail_text": None, "detail_status": "no_url",
-            "detail_error": None, "detail_missing_panels": None,
+            "detail_error": None, "detail_missing_panels": None, "detail_panels_found": 0, "detail_panels_expected": 6,
         })
         if not url:
             enriched.append(row)
@@ -573,8 +577,10 @@ def scrape_product_details(products: list[dict], page) -> list[dict]:
 
             # Interactive REWE panels are authoritative and replace the old global-text guesses.
             for key, value in interactive.items():
-                if value:
+                if value is not None:
                     row[key] = value
+            if interactive.get("ingredients_allergens_raw"):
+                row["ingredients"], row["allergens"] = _parse_ingredients_and_allergens(interactive["ingredients_allergens_raw"])
             row.update({key: value for key, value in prices.items() if value is not None})
 
             contact_text = interactive.get("contact") or ""
@@ -641,7 +647,7 @@ def export_excel(products: list[dict]) -> None:
             "source_categories": ", ".join(p.get("source_categories") or []),
             "breadcrumb_category": p.get("breadcrumb_category"),
             "catalog_price_raw": p.get("price"),
-            "catalog_price_per_package_unit": p.get("price_per_unit"),
+            "catalog_price_per_package_unit": None,
             "current_price_eur": p.get("current_price_eur"),
             "price_per_kg_or_liter": p.get("price_per_kg_or_liter"),
             "price_unit": p.get("price_unit"),
@@ -653,7 +659,7 @@ def export_excel(products: list[dict]) -> None:
             "availability": p.get("availability"),
             "max_order_quantity": p.get("max_order_quantity"),
             **{key: p.get(key) for key in (
-                "description", "product_information", "ingredients_allergens_raw", "ingredients", "nutrition", "nutrition_format", "allergens",
+                "description", "description_long", "product_description_raw", "product_information", "ingredients_allergens_raw", "ingredients", "nutrition", "nutrition_raw", "hints_raw", "nutrition_format", "allergens",
                 "storage_instructions", "preparation_instructions", "article_details", "contact",
                 "country_of_origin", "manufacturer", "net_quantity",
                 "product_detail_text", "detail_status", "detail_error", "detail_panels_found", "detail_panels_expected", "detail_missing_panels",
