@@ -431,9 +431,11 @@ def _parse_panel_texts(panel_texts: dict[str, str | None], page) -> dict:
     contact_panel = panel_texts.get("Kontakt") or ""
 
     # Keep each opened panel's own text. REWE varies between tables and plain text.
-    description_lines = [x.strip() for x in description_panel.splitlines() if x.strip()]
-    description_lines = [x for x in description_lines if not re.match(r"Artikelnummer\s*:?", x, re.I)]
-    description_long = clean(" ".join(description_lines))
+    # REWE may render article number and long copy on the same line.
+    # Remove only the leading article number, never discard the whole line.
+    description_text = clean(description_panel) or ""
+    description_text = re.sub(r"^Artikelnummer\s*:?[ \u00a0]*[A-Za-z0-9-]+\s*", "", description_text, flags=re.I)
+    description_long = clean(description_text)
     short_description = None
 
     ingredient_text = _section_after_heading(ingredients_panel, r"Zutaten\s*:") or ingredients_panel
@@ -453,7 +455,9 @@ def _parse_panel_texts(panel_texts: dict[str, str | None], page) -> dict:
         preparation = clean(re.split(r"Zubereitungsanweisung\s*:", hints_panel, maxsplit=1, flags=re.I)[1])
 
     brand_match = re.search(r"Marke\s*:\s*([^\n]+)", article_panel, re.I)
-    manufacturer_match = re.search(r"([A-ZÄÖÜ][^\n,]{2,100}(?:GmbH|mbH|AG|KG|SE|OHG))", contact_panel)
+    manufacturer_match = re.search(r"Kontaktname\s*:\s*(.+?)(?=\s+Kontaktadresse\s*:|$)", contact_panel, re.I)
+    if not manufacturer_match:
+        manufacturer_match = re.search(r"([A-ZÄÖÜ][^\n,]{2,100}(?:GmbH|mbH|AG|KG|SE|OHG))", contact_panel)
     origin_match = re.search(r"(?:Herkunft|Ursprungsland|Hergestellt in)\s*:?\s*([^\n.;]+)", article_panel + "\n" + hints_panel, re.I)
 
     return {
@@ -672,6 +676,9 @@ def scrape_product_details(products: list[dict], page) -> list[dict]:
                     row[key] = value
             if interactive.get("ingredients_allergens_raw"):
                 row["ingredients"], row["allergens"] = _parse_ingredients_and_allergens(interactive["ingredients_allergens_raw"])
+            # The listing already provides package size; reuse it for net quantity.
+            if not row.get("net_quantity") and row.get("package_size") is not None and row.get("package_unit"):
+                row["net_quantity"] = f"{row['package_size']} {row['package_unit']}"
             row.update({key: value for key, value in prices.items() if value is not None})
             if row.get("current_price_eur") is not None and float(row["current_price_eur"]) <= 0:
                 row["current_price_eur"] = None
