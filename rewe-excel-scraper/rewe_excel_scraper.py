@@ -289,123 +289,150 @@ REWE_TAB_LABELS = [
 
 
 def _main_text(page) -> str:
+    """Return product main content, excluding global navigation and footer."""
     try:
-        return page.locator("main").inner_text(timeout=3000)
+        return page.locator("main").inner_text(timeout=5000)
     except Exception:
-        return page.locator("body").inner_text(timeout=3000)
+        return page.locator("body").inner_text(timeout=5000)
 
 
-def _panel_content_after_tabs(text: str) -> str | None:
-    """REWE renders the tab navigation before the currently selected panel."""
-    normalized = text.replace("\r", "")
-    matches = list(re.finditer(r"(?m)^\s*Kontakt\s*$", normalized))
-    if matches:
-        content = normalized[matches[-1].end():]
-    else:
-        marker = re.search(
-            r"Produktbeschreibung[\s\S]{0,500}?Nährwerte[\s\S]{0,500}?"
-            r"Zutaten\s*&\s*Allergene[\s\S]{0,500}?Hinweise[\s\S]{0,300}?"
-            r"Artikeldetails[\s\S]{0,300}?Kontakt",
-            normalized, re.I,
-        )
-        content = normalized[marker.end():] if marker else ""
-    content = re.split(
-        r"Maximale Bestellmenge\s*:?\s*\d+\s*(?:Stück|Stk\.?)?|"
-        r"Das Produktdesign kann von der Abbildung abweichen",
-        content, maxsplit=1, flags=re.I,
-    )[0]
-    content = clean(content)
-    return content[:32700] if content else None
-
-
-def _click_rewe_tab(page, label: str) -> bool:
-    """Click the exact REWE tab label, avoiding broad parent-card text matches."""
-    candidates = []
-    for role in ("tab", "button"):
-        try:
-            loc = page.get_by_role(role, name=label, exact=True)
-            for i in range(min(loc.count(), 4)):
-                candidates.append(loc.nth(i))
-        except Exception:
-            pass
-    try:
-        loc = page.get_by_text(label, exact=True)
-        for i in range(min(loc.count(), 8)):
-            candidates.append(loc.nth(i))
-    except Exception:
-        pass
-    seen = set()
-    for candidate in candidates:
-        try:
-            if not candidate.is_visible():
-                continue
-            txt = clean(candidate.inner_text(timeout=500))
-            if txt != label:
-                continue
-            ident = (candidate.get_attribute("id"), candidate.get_attribute("aria-controls"), txt)
-            if ident in seen:
-                continue
-            seen.add(ident)
-            candidate.click(timeout=3000)
-            page.wait_for_timeout(350)
-            return True
-        except Exception:
-            continue
-    return False
-
-
-def _read_rewe_tab(page, label: str, click: bool = True) -> str | None:
-    if click:
-        _click_rewe_tab(page, label)
-    return _panel_content_after_tabs(_main_text(page))
+def _line_index(lines: list[str], pattern: str, start: int = 0) -> int:
+    regex = re.compile(pattern, re.I)
+    for index in range(max(0, start), len(lines)):
+        if regex.fullmatch(lines[index].strip()):
+            return index
+    return -1
 
 
 def _parse_ingredients_and_allergens(raw: str | None) -> tuple[str | None, str | None]:
     if not raw:
         return None, None
     text = clean(raw) or ""
-    ingredients_match = re.search(
-        r"Zutaten\s*:\s*(.+?)(?=(?:Allergene|Allergenhinweise|Kann Spuren|Spuren von)\s*:|$)",
-        text, re.I,
-    )
-    allergen_parts = re.findall(
-        r"(?:Allergene|Allergenhinweise|Kann Spuren von|Kann .*? enthalten|Spuren von)\s*:?\s*([^.;]+)",
-        text, re.I,
-    )
-    ingredients = clean(ingredients_match.group(1)) if ingredients_match else text
-    allergens = clean(" ".join(allergen_parts)) if allergen_parts else None
+    text = re.sub(r"^Zutaten\\s*:\\s*", "", text, flags=re.I)
+    allergen_match = re.search(r"\\b(Kann\\s+(?:Spuren\\s+von\\s+)?[^.]+(?:enthalten)?\\.?)", text, re.I)
+    allergens = clean(allergen_match.group(1)) if allergen_match else None
+    ingredients = clean(text[:allergen_match.start()]) if allergen_match else clean(text)
     return ingredients, allergens
 
 
+def _extract_rewe_sections(text: str) -> dict:
+    """Split REWE's rendered detail page using the real headings present in its text."""
+    lines = [re.sub(r"\\s+", " ", line).strip() for line in text.replace("\\r", "").splitlines()]
+    lines = [line for line in lines if line]
+    # The last exact Kontakt heading is the end of the six-tab navigation.
+    contact_nav = _line_index(lines, r"Kontakt")
+    content = lines[contact_nav + 1:] if contact_nav >= 0 else lines
+
+    ingredient_idx = _line_index(content, r"Zutaten\\s*:")
+    storage_idx = _line_index(content, r"Aufbewahrungshinweise\\s*:")
+    prep_idx = _line_index(content, r"(?:Zubereitungsanweisung|Zubereitungshinweise)\\s*:")
+    information_idx = _line_index(content, r"Information\\s*:")
+    brand_idx = _line_index(content, r"Marke\\s*:")
+    contact_idx = _line_index(content, r"Kontaktname\\s*:")
+    max_idx = _line_index(content, r"Maximale Bestellmenge.*")
+
+    nutrition_end = ingredient_idx if ingredient_idx >= 0 else next(
+        (i for i, line in enumerate(content) if re.match(r"(?:Aufbewahrungshinweise|Marke|Kontaktname)\\s*:", line, re.I)),
+        len(content),
+    )
+    nutrition = clean(" ".join(content[:nutrition_end])) if nutrition_end > 0 else None
+
+    ingredient_stops = [i for i in (information_idx, storage_idx, prep_idx, brand_idx, contact_idx, max_idx)
+                        if ingredient_idx >= 0 and i > ingredient_idx]
+    ingredient_end = min(ingredient_stops) if ingredient_stops else len(content)
+    ingredients_raw = clean(" ".join(content[ingredient_idx:ingredient_end])) if ingredient_idx >= 0 else None
+
+    hints_starts = [i for i in (storage_idx, prep_idx) if i >= 0]
+    hints_raw = storage = preparation = None
+    if hints_starts:
+        hints_start = min(hints_starts)
+        hints_stops = [i for i in (brand_idx, contact_idx, max_idx) if i > hints_start]
+        hints_end = min(hints_stops) if hints_stops else len(content)
+        hints_raw = clean(" ".join(content[hints_start:hints_end]))
+        if storage_idx >= 0:
+            stops = [i for i in (prep_idx, brand_idx, contact_idx, max_idx) if i > storage_idx]
+            storage = clean(" ".join(content[storage_idx:min(stops) if stops else len(content)]))
+        if prep_idx >= 0:
+            stops = [i for i in (brand_idx, contact_idx, max_idx) if i > prep_idx]
+            preparation = clean(" ".join(content[prep_idx:min(stops) if stops else len(content)]))
+
+    article_parts = []
+    if information_idx >= 0:
+        stops = [i for i in (storage_idx, prep_idx, brand_idx, contact_idx, max_idx) if i > information_idx]
+        article_parts.extend(content[information_idx:min(stops) if stops else len(content)])
+    if brand_idx >= 0:
+        stops = [i for i in (contact_idx, max_idx) if i > brand_idx]
+        article_parts.extend(content[brand_idx:min(stops) if stops else len(content)])
+    article_details = clean(" ".join(article_parts)) if article_parts else None
+
+    contact = None
+    if contact_idx >= 0:
+        contact = clean(" ".join(content[contact_idx:max_idx if max_idx > contact_idx else len(content)]))
+
+    article_number_idx = next((i for i, line in enumerate(lines)
+                               if re.match(r"Artikelnummer\\s*: ?[A-Za-z0-9-]+", line, re.I)), -1)
+    nutrition_tab_idx = _line_index(lines, r"Nährwerte", max(0, article_number_idx + 1))
+    description_long = product_description_raw = None
+    if article_number_idx >= 0:
+        desc_end = nutrition_tab_idx if nutrition_tab_idx > article_number_idx else article_number_idx + 1
+        product_description_raw = clean(" ".join(lines[article_number_idx:desc_end]))
+        description_long = clean(" ".join(lines[article_number_idx + 1:desc_end]))
+
+    return {
+        "product_description_raw": product_description_raw,
+        "description_long": description_long,
+        "nutrition": nutrition,
+        "nutrition_raw": nutrition,
+        "ingredients_allergens_raw": ingredients_raw,
+        "hints_raw": hints_raw,
+        "storage_instructions": storage,
+        "preparation_instructions": preparation,
+        "article_details": article_details,
+        "contact": contact,
+    }
+
+
 def read_product_sections(page) -> dict:
-    """Extract the actual REWE sections, preserving the original panel text."""
-    result = {}
-    initial_text = _main_text(page)
-    initial_lines = [line.strip() for line in initial_text.splitlines() if line.strip()]
-    article_number = re.search(r"Artikelnummer\s*:?\s*([A-Za-z0-9-]+)", initial_text, re.I)
-    result["product_information"] = f"Artikelnummer {article_number.group(1)}" if article_number else None
-    # The short subtitle beneath the product title is part of Produktbeschreibung.
-    if len(initial_lines) >= 2:
-        subtitle = initial_lines[1]
-        if subtitle.lower() not in {"produktbeschreibung", "marke"} and not re.match(r"Artikelnummer", subtitle, re.I):
-            result["description"] = subtitle[:3000]
-
-    # Nährwerte is expanded by default; read it before clicking anything else.
-    result["nutrition"] = _read_rewe_tab(page, "Nährwerte", click=False)
-
-    # Zutaten & Allergene is ONE REWE section, not two separate tabs.
-    raw_ingredients = _read_rewe_tab(page, "Zutaten & Allergene", click=True)
-    result["ingredients_allergens_raw"] = raw_ingredients
-    result["ingredients"], result["allergens"] = _parse_ingredients_and_allergens(raw_ingredients)
-
-    result["storage_instructions"] = _read_rewe_tab(page, "Hinweise", click=True)
-    result["article_details"] = _read_rewe_tab(page, "Artikeldetails", click=True)
-    result["contact"] = _read_rewe_tab(page, "Kontakt", click=True)
-
-    result["nutrition_format"] = "text_or_table" if result.get("nutrition") else None
+    """Read the rendered product page once and split its six content sections."""
+    main_text = _main_text(page)
+    result = _extract_rewe_sections(main_text)
     try:
-        if result.get("nutrition"):
-            result["nutrition_format"] = "table" if page.locator("main table:visible").count() else "text"
+        h1 = page.locator("main h1").first
+        if h1.count():
+            result["product_title"] = clean(h1.inner_text(timeout=1500))
+    except Exception:
+        result["product_title"] = None
+
+    article_number = re.search(r"Artikelnummer\\s*: ?([A-Za-z0-9-]+)", main_text, re.I)
+    result["product_information"] = f"Artikelnummer {article_number.group(1)}" if article_number else None
+
+    try:
+        title = result.get("product_title")
+        main_lines = [line.strip() for line in main_text.splitlines() if line.strip()]
+        if title and title in main_lines:
+            title_pos = main_lines.index(title)
+            for candidate in main_lines[title_pos + 1:title_pos + 6]:
+                if not re.match(r"^(?:Marke:|Artikelnummer|Konkreter Preis|Standort wählen|Packungsgröße|Sorte)", candidate, re.I):
+                    result["description"] = candidate[:3000]
+                    break
+    except Exception:
+        pass
+
+    panel_values = {
+        "Produktbeschreibung": result.get("product_description_raw"),
+        "Nährwerte": result.get("nutrition_raw"),
+        "Zutaten & Allergene": result.get("ingredients_allergens_raw"),
+        "Hinweise": result.get("hints_raw"),
+        "Artikeldetails": result.get("article_details"),
+        "Kontakt": result.get("contact"),
+    }
+    result["detail_panels_found"] = sum(bool(v) for v in panel_values.values())
+    result["detail_panels_expected"] = len(panel_values)
+    result["detail_missing_panels"] = ", ".join(k for k, v in panel_values.items() if not v) or None
+    result["nutrition_format"] = "table" if "|" in (result.get("nutrition") or "") else "text"
+    try:
+        if page.locator("main table:visible").count():
+            result["nutrition_format"] = "table"
     except Exception:
         pass
 
