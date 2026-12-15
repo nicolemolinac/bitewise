@@ -332,7 +332,10 @@ def _click_rewe_section(page, label: str):
     """Open one REWE information tab/accordion and return its visible panel text."""
     pattern = re.compile(rf"^{re.escape(label)}$", re.I)
     candidates = []
-    for role in ("tab", "button", "link"):
+    # Only interactive tabs/buttons are allowed here. Never click links:
+    # product pages contain navigation links (e.g. Neuheiten/productList) that
+    # can unexpectedly take the scraper away from the product detail page.
+    for role in ("tab", "button"):
         try:
             candidates.append(page.get_by_role(role, name=pattern).first)
         except Exception:
@@ -345,6 +348,15 @@ def _click_rewe_section(page, label: str):
     for locator in candidates:
         try:
             if not locator.count() or not locator.is_visible():
+                continue
+            # A text locator may resolve to a span inside an anchor. Reject it,
+            # and accept only a real button/tab (or a child contained by one).
+            safe_target = locator.evaluate("""el => {
+                if (el.closest('a[href]')) return false;
+                return !!el.closest('button,[role=' + '"' + 'tab' + '"' + ']') ||
+                       el.matches('button,[role=' + '"' + 'tab' + '"' + ']');
+            }""")
+            if not safe_target:
                 continue
             controls_id = locator.get_attribute("aria-controls")
             locator.click(timeout=2500)
@@ -497,8 +509,15 @@ def _visible_nutrition_table(page) -> bool:
 def read_product_sections(page) -> dict:
     """Open and read each of REWE's six real information panels individually."""
     panel_texts = {}
+    product_url_before = page.url
     for label in REWE_TAB_LABELS:
         value, opened = _click_rewe_section(page, label)
+        # A panel interaction must never navigate away from the product page.
+        if page.url != product_url_before:
+            print(f"[NAVIGATION GUARD] Unexpected URL after {label}: {page.url} — returning to product")
+            page.goto(product_url_before, wait_until="domcontentloaded", timeout=30000)
+            page.wait_for_timeout(300)
+            value = None
         if value:
             # If a click returned the whole main page, isolate the active panel by its heading.
             if len(value) > 18000:
