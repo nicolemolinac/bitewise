@@ -567,7 +567,7 @@ def _parse_panel_texts(panel_texts: dict[str, str | None], page, initial_main_te
     if not manufacturer_match:
         manufacturer_match = re.search(r"([A-ZÄÖÜ][^\n,]{2,100}(?:GmbH|mbH|AG|KG|SE|OHG))", contact_panel)
     origin_match = re.search(
-        r"(?:Ort der Erzeugung|Ursprungsland|Ursprung|Herkunft|Hergestellt in)\s*:?\s*(.+?)(?=\s+(?:Marke|Eigenschaften|Öko Kontrollstelle|Serviervorschlag|Fischfanggebiet|Fangmethode|Sorte|Alkoholgehalt)\s*:|[.;\n]|$)",
+        r"(?:Ort der Erzeugung|Ursprungsland|Ursprung|Herkunft|Hergestellt in)\s*:?\s*(.+?)(?=\s+(?:Marke|Eigenschaften|Öko Kontrollstelle|Serviervorschlag|Fischfanggebiet|Fangmethode|Sorte|Alkoholgehalt|Landwirtschaft)\s*:|[.;\n]|$)",
         article_panel + "\n" + hints_panel, re.I
     )
     drained_match = re.search(r"Abtropfgewicht\s*:?\s*([0-9]+(?:[.,][0-9]+)?\s*(?:g|kg|ml|l))", article_panel, re.I)
@@ -833,7 +833,7 @@ def scrape_product_details(products: list[dict], page) -> list[dict]:
             article_text = interactive.get("article_details") or ""
             hints_text = interactive.get("hints_raw") or ""
             origin_match = re.search(
-                r"(?:Ort der Erzeugung|Ursprungsland|Ursprung|Herkunft|Hergestellt in)\s*:?\s*(.+?)(?=\s+(?:Marke|Eigenschaften|Öko Kontrollstelle|Serviervorschlag|Fischfanggebiet|Fangmethode|Sorte|Alkoholgehalt)\s*:|[.;\n]|$)",
+                r"(?:Ort der Erzeugung|Ursprungsland|Ursprung|Herkunft|Hergestellt in)\s*:?\s*(.+?)(?=\s+(?:Marke|Eigenschaften|Öko Kontrollstelle|Serviervorschlag|Fischfanggebiet|Fangmethode|Sorte|Alkoholgehalt|Landwirtschaft)\s*:|[.;\n]|$)",
                 article_text + "\n" + hints_text, re.I
             )
             if origin_match:
