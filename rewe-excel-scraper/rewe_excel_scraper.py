@@ -682,6 +682,7 @@ def read_product_sections(page) -> dict:
     product_url_before = page.url
     initial_main_text = _main_text(page)
     initial_sections = _extract_heading_sections(initial_main_text)
+    expected_labels = set(initial_sections)
     for label in REWE_TAB_LABELS:
         # REWE often renders the section controls as collapsed tabs/accordions;
         # their headings are therefore absent from main.inner_text() until opened.
@@ -692,6 +693,8 @@ def read_product_sections(page) -> dict:
             panel_texts[label] = initial_value
             continue
         value, opened = _click_rewe_section(page, label)
+        if opened:
+            expected_labels.add(label)
         if not value:
             updated_sections = _extract_heading_sections(_main_text(page))
             value = updated_sections.get(label) or initial_value
@@ -716,6 +719,14 @@ def read_product_sections(page) -> dict:
 
     # Capture the actual active panel after each click when the page exposes it.
     result = _parse_panel_texts(panel_texts, page, initial_main_text)
+    try:
+        parsed_panels = json.loads(result.get("all_panels_raw") or "{}")
+    except (TypeError, ValueError):
+        parsed_panels = {}
+    result["detail_panels_found"] = len(parsed_panels)
+    result["detail_panels_expected"] = len(expected_labels)
+    missing_labels = sorted(expected_labels - set(parsed_panels))
+    result["detail_missing_panels"] = "; ".join(missing_labels) or None
 
     try:
         h1 = page.locator("h1").first
