@@ -567,7 +567,7 @@ def _panel_content_is_valid(label: str, value: str | None) -> bool:
     if not value or len(value.strip()) < 4:
         return False
     if label == "Produktbeschreibung":
-        return not _is_placeholder(re.sub(r"^Artikelnummer\\s*:?[ \\u00a0]*[A-Za-z0-9-]+\\s*", "", value, flags=re.I))
+        return not _is_placeholder(re.sub(r"^Artikelnummer\s*:?\s*[A-Za-z0-9-]+\s*", "", value, flags=re.I))
     checks = {
         "Produktbeschreibung": r"Artikelnummer|Beschreibung|hergestellt|Produkt",
         "Nährwerte": r"Nährwerte|Energie|kJ|kcal|Fett|Kohlenhydrate|Eiweiß|Salz",
