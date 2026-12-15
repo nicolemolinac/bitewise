@@ -247,49 +247,49 @@ def scrape_catalog(postcode: str, limit: int | None, page) -> list[dict]:
 def scrape_product_details(products: list[dict], page) -> list[dict]:
     enriched = []
     for index, product in enumerate(products, start=1):
-                row = dict(product)
-                url = row.get("product_url")
-                row.update({
-                    "description": None, "ingredients": None, "nutrition": None,
-                    "allergens": None, "storage_instructions": None,
-                    "preparation_instructions": None, "country_of_origin": None,
-                    "manufacturer": None, "net_quantity": None,
-                    "product_detail_text": None, "detail_status": "no_url",
-                    "detail_error": None,
-                })
-                if not url:
-                    enriched.append(row)
-                    continue
-                try:
-                    print(f"[DETAIL {index}/{len(products)}] {row.get('name_original', '')[:65]}")
-                    response = page.goto(url, wait_until="domcontentloaded", timeout=45000)
-                    if response and response.status >= 400:
-                        raise RuntimeError(f"HTTP {response.status}")
-                    try:
-                        page.wait_for_load_state("networkidle", timeout=5000)
-                    except Exception:
-                        pass
-                    page.wait_for_timeout(400)
-                    html = page.content()
-                    details = extract_detail(html)
-                    for key, value in details.items():
-                        if key == "detail_brand":
-                            if not row.get("brand"):
-                                row["brand"] = value
-                        else:
-                            row[key] = value
-                    found = sum(bool(row.get(k)) for k in (
-                        "description", "ingredients", "nutrition", "allergens",
-                        "storage_instructions", "preparation_instructions",
-                        "country_of_origin", "manufacturer", "net_quantity",
-                    ))
-                    row["detail_status"] = "success" if found >= 2 else "partial"
-                except Exception as exc:
-                    row["detail_status"] = "error"
-                    row["detail_error"] = str(exc)[:1000]
-                    print(f"[DETAIL ERROR] {row['detail_error']}")
-                enriched.append(row)
-                time.sleep(DETAIL_DELAY_SECONDS)
+        row = dict(product)
+        url = row.get("product_url")
+        row.update({
+            "description": None, "ingredients": None, "nutrition": None,
+            "allergens": None, "storage_instructions": None,
+            "preparation_instructions": None, "country_of_origin": None,
+            "manufacturer": None, "net_quantity": None,
+            "product_detail_text": None, "detail_status": "no_url",
+            "detail_error": None,
+        })
+        if not url:
+            enriched.append(row)
+            continue
+        try:
+            print(f"[DETAIL {index}/{len(products)}] {row.get('name_original', '')[:65]}")
+            response = page.goto(url, wait_until="domcontentloaded", timeout=45000)
+            if response and response.status >= 400:
+                raise RuntimeError(f"HTTP {response.status}")
+            try:
+                page.wait_for_load_state("networkidle", timeout=5000)
+            except Exception:
+                pass
+            page.wait_for_timeout(400)
+            html = page.content()
+            details = extract_detail(html)
+            for key, value in details.items():
+                if key == "detail_brand":
+                    if not row.get("brand"):
+                        row["brand"] = value
+                else:
+                    row[key] = value
+            found = sum(bool(row.get(k)) for k in (
+                "description", "ingredients", "nutrition", "allergens",
+                "storage_instructions", "preparation_instructions",
+                "country_of_origin", "manufacturer", "net_quantity",
+            ))
+            row["detail_status"] = "success" if found >= 2 else "partial"
+        except Exception as exc:
+            row["detail_status"] = "error"
+            row["detail_error"] = str(exc)[:1000]
+            print(f"[DETAIL ERROR] {row['detail_error']}")
+        enriched.append(row)
+        time.sleep(DETAIL_DELAY_SECONDS)
     return enriched
 
 
