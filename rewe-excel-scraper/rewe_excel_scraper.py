@@ -44,7 +44,9 @@ DATA_DICTIONARY = {
     "product_information": "Text from the initially expanded product information panel.",
     "product_name": "Visible product title from the category listing.",
     "brand": "Brand, when provided by REWE.",
-    "category": "Product category from the final breadcrumb item when available.",
+    "category": "Best available product category; not the generic bonus source bucket.",
+    "source_category": "Category URL slug from which the product was collected.",
+    "source_categories": "All category source slugs where the product was discovered.",
     "catalog_price_raw": "Raw price field returned by REWE category data; not assumed to be the shelf price.",
     "catalog_price_per_package_unit": "Raw catalog price divided by parsed package size; diagnostic only, not the displayed €/kg price.",
     "package_size": "Parsed package quantity from the listing.",
@@ -53,7 +55,8 @@ DATA_DICTIONARY = {
     "image_url": "Product image URL, when available.",
     "availability": "Availability signal from the category listing.",
     "description": "Product description from structured data or visible product detail text.",
-    "ingredients": "Full ingredients declaration when exposed on the product page.",
+    "ingredients_allergens_raw": "Complete original text from REWE's combined Zutaten & Allergene section.",
+    "ingredients": "Ingredients declaration parsed from the combined Zutaten & Allergene section; raw text is preserved separately.",
     "nutrition": "Nutrition facts preserved as extracted from REWE, whether displayed as a table or plain text.",
     "nutrition_format": "Observed rendering format of the REWE nutrition panel (table, text, or text_or_table).",
     "allergens": "Allergen information when available.",
@@ -238,11 +241,16 @@ def scrape_catalog(postcode: str, limit: int | None, page) -> list[dict]:
         except Exception as exc:
             print(f"[CATALOG ERROR] {category}: {str(exc)[:300]}")
         for row in category_rows:
+            row["source_category"] = category
+            row["source_categories"] = [category]
             key = str(row.get("external_id") or row.get("product_url") or row.get("name_original"))
             previous = products_by_id.get(key)
             if previous is None:
                 products_by_id[key] = row
             else:
+                sources = previous.setdefault("source_categories", [])
+                if category not in sources:
+                    sources.append(category)
                 for field, value in row.items():
                     if previous.get(field) in (None, "", "unknown") and value not in (None, ""):
                         previous[field] = value
@@ -257,208 +265,144 @@ def scrape_catalog(postcode: str, limit: int | None, page) -> list[dict]:
 
 
 
-SECTION_LABELS = {
-    "nutrition": [r"^Nährwerte$"],
-    "ingredients": [r"^Zutaten$"],
-    "allergens": [r"^Allergene$"],
-    "storage_instructions": [r"^Hinweise$", r"^Aufbewahrung$"],
-    "article_details": [r"^Artikeldetails$"],
-    "contact": [r"^Kontakt$"],
-}
+REWE_TAB_LABELS = [
+    "Produktbeschreibung", "Nährwerte", "Zutaten & Allergene",
+    "Hinweise", "Artikeldetails", "Kontakt",
+]
 
 
-def _panel_text_for_trigger(trigger, page) -> str | None:
-    """Read only a panel explicitly associated with this trigger; never a nearby unrelated tab."""
+def _main_text(page) -> str:
     try:
-        value = trigger.evaluate("""el => {
-            const visible = n => !!(n && n.getClientRects().length &&
-                getComputedStyle(n).visibility !== 'hidden' &&
-                getComputedStyle(n).display !== 'none');
-            const read = n => visible(n) && n.innerText ? n.innerText.trim() : '';
-            const control = el.closest('[role="tab"],button,[aria-expanded],summary,[role="button"]') || el;
-            const controls = control.getAttribute('aria-controls') || el.getAttribute('aria-controls');
-            if (controls) {
-                const panel = document.getElementById(controls);
-                const text = read(panel);
-                if (text) return text;
-            }
-            const id = control.id || el.id;
-            if (id) {
-                const panel = document.querySelector(
-                    '[aria-labelledby="' + CSS.escape(id) + '"],[data-labelledby="' + CSS.escape(id) + '"]'
-                );
-                const text = read(panel);
-                if (text) return text;
-            }
-            const details = control.closest('details') || el.closest('details');
-            if (details && details.open) {
-                const summary = details.querySelector('summary');
-                const body = Array.from(details.children).filter(n => n !== summary).map(n => read(n)).filter(Boolean).join(' ');
-                if (body) return body;
-            }
-            // Some REWE accordions use a button followed by its panel as siblings.
-            for (const candidate of [control.nextElementSibling, el.nextElementSibling]) {
-                const text = read(candidate);
-                if (text && candidate !== control && !candidate.contains(control)) return text;
-            }
-            // Inspect only the trigger's immediate parent, not arbitrary ancestors.
-            const parent = control.parentElement;
-            if (parent) {
-                const siblings = Array.from(parent.children).filter(n => n !== control);
-                for (const sibling of siblings) {
-                    const panel = sibling.matches('[role="tabpanel"],[data-state="open"],[aria-hidden="false"]')
-                        ? sibling : sibling.querySelector('[role="tabpanel"],[data-state="open"],[aria-hidden="false"]');
-                    const text = read(panel);
-                    if (text) return text;
-                }
-            }
-            return '';
-        }""")
-        value = clean(value)
-        return value[:32700] if value else None
+        return page.locator("main").inner_text(timeout=3000)
     except Exception:
-        return None
+        return page.locator("body").inner_text(timeout=3000)
 
 
-def _trigger_is_open(trigger) -> bool:
-    try:
-        expanded = (trigger.get_attribute("aria-expanded") or "").lower()
-        selected = (trigger.get_attribute("aria-selected") or "").lower()
-        state = (trigger.get_attribute("data-state") or "").lower()
-        cls = (trigger.get_attribute("class") or "").lower()
-        return expanded == "true" or selected == "true" or state == "open" or any(
-            token in cls.split() for token in ("active", "selected", "is-active")
+def _panel_content_after_tabs(text: str) -> str | None:
+    """REWE renders the tab navigation before the currently selected panel."""
+    normalized = text.replace("\r", "")
+    matches = list(re.finditer(r"(?m)^\s*Kontakt\s*$", normalized))
+    if matches:
+        content = normalized[matches[-1].end():]
+    else:
+        marker = re.search(
+            r"Produktbeschreibung[\s\S]{0,500}?Nährwerte[\s\S]{0,500}?"
+            r"Zutaten\s*&\s*Allergene[\s\S]{0,500}?Hinweise[\s\S]{0,300}?"
+            r"Artikeldetails[\s\S]{0,300}?Kontakt",
+            normalized, re.I,
         )
-    except Exception:
-        return False
+        content = normalized[marker.end():] if marker else ""
+    content = re.split(
+        r"Maximale Bestellmenge\s*:?\s*\d+\s*(?:Stück|Stk\.?)?|"
+        r"Das Produktdesign kann von der Abbildung abweichen",
+        content, maxsplit=1, flags=re.I,
+    )[0]
+    content = clean(content)
+    return content[:32700] if content else None
 
 
-def click_and_read_section(page, patterns: list[str]) -> str | None:
-    """Read an already-open tab first; only click closed triggers, then read their own panel."""
-    selectors = ['[role="tab"]', '[role="button"]', 'button', 'a', 'summary', '[aria-expanded]']
+def _click_rewe_tab(page, label: str) -> bool:
+    """Click the exact REWE tab label, avoiding broad parent-card text matches."""
     candidates = []
-    for pattern in patterns:
-        regex = re.compile(pattern, re.I)
-        for selector in selectors:
-            try:
-                loc = page.locator(selector).filter(has_text=regex)
-                for i in range(min(loc.count(), 8)):
-                    candidates.append(loc.nth(i))
-            except Exception:
-                pass
+    for role in ("tab", "button"):
         try:
-            loc = page.get_by_text(regex, exact=True)
-            for i in range(min(loc.count(), 8)):
+            loc = page.get_by_role(role, name=label, exact=True)
+            for i in range(min(loc.count(), 4)):
                 candidates.append(loc.nth(i))
         except Exception:
             pass
-
-    # De-duplicate locators by their rendered text and prioritize the currently open one.
+    try:
+        loc = page.get_by_text(label, exact=True)
+        for i in range(min(loc.count(), 8)):
+            candidates.append(loc.nth(i))
+    except Exception:
+        pass
     seen = set()
-    unique = []
-    for trigger in candidates:
+    for candidate in candidates:
         try:
-            if not trigger.is_visible():
+            if not candidate.is_visible():
                 continue
-            label = clean(trigger.inner_text(timeout=500)) or ""
-            if not label or len(label) > 120 or not any(re.search(p, label, re.I) for p in patterns):
+            txt = clean(candidate.inner_text(timeout=500))
+            if txt != label:
                 continue
-            key = (label.lower(), trigger.get_attribute("id"), trigger.get_attribute("aria-controls"))
-            if key not in seen:
-                seen.add(key)
-                unique.append((trigger, label))
+            ident = (candidate.get_attribute("id"), candidate.get_attribute("aria-controls"), txt)
+            if ident in seen:
+                continue
+            seen.add(ident)
+            candidate.click(timeout=3000)
+            page.wait_for_timeout(350)
+            return True
         except Exception:
             continue
+    return False
 
-    for trigger, label in sorted(unique, key=lambda item: not _trigger_is_open(item[0])):
-        # Critical: the first panel may be expanded without aria-expanded/selected.
-        # Detect its visible associated content before clicking, or the click may close it.
-        value = _panel_text_for_trigger(trigger, page)
-        if value and value.lower() != label.lower():
-            return value
-        if not _trigger_is_open(trigger):
-            try:
-                trigger.click(timeout=2500)
-                page.wait_for_timeout(250)
-            except Exception:
-                continue
-            value = _panel_text_for_trigger(trigger, page)
-            if value and value.lower() != label.lower():
-                return value
-    return None
+
+def _read_rewe_tab(page, label: str, click: bool = True) -> str | None:
+    if click:
+        _click_rewe_tab(page, label)
+    return _panel_content_after_tabs(_main_text(page))
+
+
+def _parse_ingredients_and_allergens(raw: str | None) -> tuple[str | None, str | None]:
+    if not raw:
+        return None, None
+    text = clean(raw) or ""
+    ingredients_match = re.search(
+        r"Zutaten\s*:\s*(.+?)(?=(?:Allergene|Allergenhinweise|Kann Spuren|Spuren von)\s*:|$)",
+        text, re.I,
+    )
+    allergen_parts = re.findall(
+        r"(?:Allergene|Allergenhinweise|Kann Spuren von|Kann .*? enthalten|Spuren von)\s*:?\s*([^.;]+)",
+        text, re.I,
+    )
+    ingredients = clean(ingredients_match.group(1)) if ingredients_match else text
+    allergens = clean(" ".join(allergen_parts)) if allergen_parts else None
+    return ingredients, allergens
 
 
 def read_product_sections(page) -> dict:
-    """Read REWE's product tabs, starting with the default-open nutrition panel."""
+    """Extract the actual REWE sections, preserving the original panel text."""
     result = {}
+    # Nährwerte is expanded by default; read it before clicking anything else.
+    result["nutrition"] = _read_rewe_tab(page, "Nährwerte", click=False)
 
-    # REWE normally opens Nährwerte by default. Capture it FIRST and do not click
-    # an already-expanded tab, because that would collapse the panel before reading.
-    result["nutrition"] = click_and_read_section(page, [r"^Nährwerte$", r"^Nährwertangaben$"])
+    # Zutaten & Allergene is ONE REWE section, not two separate tabs.
+    raw_ingredients = _read_rewe_tab(page, "Zutaten & Allergene", click=True)
+    result["ingredients_allergens_raw"] = raw_ingredients
+    result["ingredients"], result["allergens"] = _parse_ingredients_and_allergens(raw_ingredients)
 
-    result["product_information"] = click_and_read_section(
-        page, [r"^Produktinformationen$", r"^Produktinformation$", r"^Produktdetails$",
-               r"^Produktbeschreibung$", r"^Produkt$"]
-    )
-    result["allergens"] = click_and_read_section(page, [r"^Allergene$", r"^Allergenhinweise$"])
-    result["ingredients"] = click_and_read_section(page, [r"^Zutaten$"])
-    result["storage_instructions"] = click_and_read_section(
-        page, [r"^Hinweise$", r"^Aufbewahrung$", r"^Aufbewahrungshinweise$"]
-    )
-    result["article_details"] = click_and_read_section(page, [r"^Artikeldetails$"])
-    result["contact"] = click_and_read_section(page, [r"^Kontakt$"])
+    result["storage_instructions"] = _read_rewe_tab(page, "Hinweise", click=True)
+    result["article_details"] = _read_rewe_tab(page, "Artikeldetails", click=True)
+    result["contact"] = _read_rewe_tab(page, "Kontakt", click=True)
 
-    if not result.get("ingredients") or not result.get("allergens"):
-        click_and_read_section(page, [r"^Zutaten\s*&\s*Allergene$", r"^Zutaten und Allergene$"])
-        if not result.get("ingredients"):
-            result["ingredients"] = click_and_read_section(page, [r"^Zutaten$"])
-        if not result.get("allergens"):
-            result["allergens"] = click_and_read_section(page, [r"^Allergene$", r"^Allergenhinweise$"])
+    try:
+        result["product_information"] = clean(_main_text(page)[:1800])
+    except Exception:
+        result["product_information"] = None
 
-    hints_text = result.get("storage_instructions") or ""
-    prep = re.search(
-        r"(?:Zubereitung|Verwendung|Anwendung)\s*:?\s*(.+?)(?=(?:Aufbewahrung|Lagerung|Herkunft|Information)\s*:|$)",
-        hints_text, re.I
-    )
-    result["preparation_instructions"] = clean(prep.group(1)) if prep else None
-
-    info = result.get("product_information") or ""
-    if info:
-        if not result.get("ingredients"):
-            m = re.search(r"Zutaten\s*:?\s*(.+?)(?=(?:Allergene|Nährwerte|Hinweise|Artikeldetails|Kontakt)\s*:|$)", info, re.I)
-            result["ingredients"] = clean(m.group(1)) if m else None
-        if not result.get("allergens"):
-            m = re.search(r"(?:Allergene|Allergenhinweise)\s*:?\s*(.+?)(?=(?:Zutaten|Nährwerte|Hinweise|Artikeldetails|Kontakt)\s*:|$)", info, re.I)
-            result["allergens"] = clean(m.group(1)) if m else None
-
-    # inner_text() preserves values whether REWE renders nutrition as an HTML table or plain text.
     result["nutrition_format"] = "text_or_table" if result.get("nutrition") else None
     try:
-        nutrition_trigger = page.get_by_text(re.compile(r"^Nährwerte$", re.I), exact=True).first
-        if nutrition_trigger.count():
-            controls = nutrition_trigger.get_attribute("aria-controls")
-            if controls:
-                panel = page.locator("#" + controls)
-                if panel.count():
-                    result["nutrition_format"] = "table" if panel.locator("table").count() else "text"
+        if result.get("nutrition"):
+            result["nutrition_format"] = "table" if page.locator("main table:visible").count() else "text"
     except Exception:
         pass
 
     result["breadcrumb_category"] = None
-    breadcrumb_selectors = [
-        'nav[aria-label*="Breadcrumb" i] a',
-        'nav[aria-label*="Brotkrume" i] a',
-        '[data-testid*="breadcrumb" i] a',
-        'main nav a[href*="/shop/c/"]',
-        'main [class*="breadcrumb" i] a',
-    ]
-    for selector in breadcrumb_selectors:
+    for selector in (
+        'nav[aria-label*="Breadcrumb" i]',
+        'nav[aria-label*="Brotkrume" i]',
+        '[data-testid*="breadcrumb" i]',
+        'main nav',
+        'main [class*="breadcrumb" i]',
+    ):
         try:
             loc = page.locator(selector)
-            labels = [clean(loc.nth(i).inner_text(timeout=400)) for i in range(min(loc.count(), 12))]
+            labels = []
+            for i in range(min(loc.count(), 8)):
+                labels.extend([clean(x) for x in loc.nth(i).locator("a").all_inner_texts()])
             labels = [x for x in labels if x]
             if labels:
-                result["breadcrumb_category"] = " > ".join(labels)
+                result["breadcrumb_category"] = " > ".join(dict.fromkeys(labels))
                 break
         except Exception:
             continue
@@ -535,7 +479,7 @@ def scrape_product_details(products: list[dict], page) -> list[dict]:
         row = dict(product)
         url = row.get("product_url")
         row.update({
-            "description": None, "ingredients": None, "nutrition": None,
+            "description": None, "ingredients": None, "ingredients_allergens_raw": None, "nutrition": None,
             "allergens": None, "storage_instructions": None,
             "preparation_instructions": None, "country_of_origin": None,
             "manufacturer": None, "net_quantity": None,
@@ -618,7 +562,7 @@ def scrape_product_details(products: list[dict], page) -> list[dict]:
                 except Exception:
                     pass
 
-            required_panels = ("nutrition", "ingredients", "allergens",
+            required_panels = ("nutrition", "ingredients_allergens_raw",
                                "storage_instructions", "article_details", "contact")
             found = sum(bool(row.get(k)) for k in required_panels)
             row["detail_status"] = "success" if found == len(required_panels) else "partial"
@@ -644,6 +588,8 @@ def export_excel(products: list[dict]) -> None:
             "product_name": p.get("name_original"),
             "brand": p.get("brand"),
             "category": p.get("category"),
+            "source_category": p.get("source_category") or p.get("category"),
+            "source_categories": ", ".join(p.get("source_categories") or []),
             "breadcrumb_category": p.get("breadcrumb_category"),
             "catalog_price_raw": p.get("price"),
             "catalog_price_per_package_unit": p.get("price_per_unit"),
@@ -658,7 +604,7 @@ def export_excel(products: list[dict]) -> None:
             "availability": p.get("availability"),
             "max_order_quantity": p.get("max_order_quantity"),
             **{key: p.get(key) for key in (
-                "description", "product_information", "ingredients", "nutrition", "nutrition_format", "allergens",
+                "description", "product_information", "ingredients_allergens_raw", "ingredients", "nutrition", "nutrition_format", "allergens",
                 "storage_instructions", "preparation_instructions", "article_details", "contact",
                 "country_of_origin", "manufacturer", "net_quantity",
                 "product_detail_text", "detail_status", "detail_error", "detail_panels_found", "detail_panels_expected", "detail_missing_panels",
