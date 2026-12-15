@@ -268,39 +268,50 @@ SECTION_LABELS = {
 
 
 def _panel_text_for_trigger(trigger, page) -> str | None:
-    """Read the content associated with a trigger without toggling an already-open panel."""
+    """Read only a panel explicitly associated with this trigger; never a nearby unrelated tab."""
     try:
-        controls = trigger.get_attribute("aria-controls")
-        trigger_id = trigger.get_attribute("id")
-        if controls:
-            panel = page.locator("#" + controls)
-            if panel.count() and panel.is_visible():
-                value = clean(panel.inner_text(timeout=1200))
-                if value:
-                    return value[:32700]
-        if trigger_id:
-            for selector in (f'[aria-labelledby="{trigger_id}"]', f'[data-labelledby="{trigger_id}"]'):
-                panel = page.locator(selector)
-                if panel.count() and panel.first.is_visible():
-                    value = clean(panel.first.inner_text(timeout=1200))
-                    if value:
-                        return value[:32700]
         value = trigger.evaluate("""el => {
-            const visible = n => n && n.getClientRects().length && getComputedStyle(n).visibility !== 'hidden';
-            const id = el.getAttribute('aria-controls');
+            const visible = n => !!(n && n.getClientRects().length &&
+                getComputedStyle(n).visibility !== 'hidden' &&
+                getComputedStyle(n).display !== 'none');
+            const read = n => visible(n) && n.innerText ? n.innerText.trim() : '';
+            const control = el.closest('[role="tab"],button,[aria-expanded],summary,[role="button"]') || el;
+            const controls = control.getAttribute('aria-controls') || el.getAttribute('aria-controls');
+            if (controls) {
+                const panel = document.getElementById(controls);
+                const text = read(panel);
+                if (text) return text;
+            }
+            const id = control.id || el.id;
             if (id) {
-                const p = document.getElementById(id);
-                if (visible(p)) return p.innerText;
+                const panel = document.querySelector(
+                    '[aria-labelledby="' + CSS.escape(id) + '"],[data-labelledby="' + CSS.escape(id) + '"]'
+                );
+                const text = read(panel);
+                if (text) return text;
             }
-            const details = el.closest('details');
-            if (details && details.open) return details.innerText;
-            let n = el.parentElement;
-            for (let i = 0; n && i < 4; i++, n = n.parentElement) {
-                const p = n.querySelector('[role="tabpanel"], [data-state="open"], [aria-hidden="false"]');
-                if (visible(p) && p.innerText.trim().length > el.innerText.trim().length) return p.innerText;
+            const details = control.closest('details') || el.closest('details');
+            if (details && details.open) {
+                const summary = details.querySelector('summary');
+                const body = Array.from(details.children).filter(n => n !== summary).map(n => read(n)).filter(Boolean).join(' ');
+                if (body) return body;
             }
-            const sibling = el.nextElementSibling;
-            if (visible(sibling)) return sibling.innerText;
+            // Some REWE accordions use a button followed by its panel as siblings.
+            for (const candidate of [control.nextElementSibling, el.nextElementSibling]) {
+                const text = read(candidate);
+                if (text && candidate !== control && !candidate.contains(control)) return text;
+            }
+            // Inspect only the trigger's immediate parent, not arbitrary ancestors.
+            const parent = control.parentElement;
+            if (parent) {
+                const siblings = Array.from(parent.children).filter(n => n !== control);
+                for (const sibling of siblings) {
+                    const panel = sibling.matches('[role="tabpanel"],[data-state="open"],[aria-hidden="false"]')
+                        ? sibling : sibling.querySelector('[role="tabpanel"],[data-state="open"],[aria-hidden="false"]');
+                    const text = read(panel);
+                    if (text) return text;
+                }
+            }
             return '';
         }""")
         value = clean(value)
@@ -467,11 +478,15 @@ def extract_price_signals(page) -> dict:
         if isinstance(offers, list):
             offers = offers[0] if offers else {}
         if isinstance(offers, dict) and offers.get("price") is not None:
-            result["current_price_eur"] = float(str(offers["price"]).replace(",", "."))
+            candidate_price = float(str(offers["price"]).replace(",", "."))
+            if candidate_price > 0:
+                result["current_price_eur"] = candidate_price
         if result["current_price_eur"] is None:
             meta = soup.select_one('meta[itemprop="price"], meta[property="product:price:amount"]')
             if meta and meta.get("content"):
-                result["current_price_eur"] = float(meta["content"].replace(",", "."))
+                candidate_price = float(meta["content"].replace(",", "."))
+                if candidate_price > 0:
+                    result["current_price_eur"] = candidate_price
     except Exception:
         pass
 
