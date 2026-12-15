@@ -359,13 +359,12 @@ def click_and_read_section(page, patterns: list[str]) -> str | None:
             continue
 
     for trigger, label in sorted(unique, key=lambda item: not _trigger_is_open(item[0])):
-        # Critical: the first panel on REWE product pages may already be expanded.
-        # Read it as-is; clicking it would close it and make its data disappear.
-        if _trigger_is_open(trigger):
-            value = _panel_text_for_trigger(trigger, page)
-            if value and value.lower() != label.lower():
-                return value
-        else:
+        # Critical: the first panel may be expanded without aria-expanded/selected.
+        # Detect its visible associated content before clicking, or the click may close it.
+        value = _panel_text_for_trigger(trigger, page)
+        if value and value.lower() != label.lower():
+            return value
+        if not _trigger_is_open(trigger):
             try:
                 trigger.click(timeout=2500)
                 page.wait_for_timeout(250)
@@ -382,7 +381,8 @@ def read_product_sections(page) -> dict:
     result = {}
     # Capture the default-open product information panel before touching any other tab.
     result["product_information"] = click_and_read_section(
-        page, [r"^Produktinformationen$", r"^Produktinformation$", r"^Produktdetails$"]
+        page, [r"^Produktinformationen$", r"^Produktinformation$", r"^Produktdetails$",
+               r"^Produktbeschreibung$", r"^Produkt$"]
     )
 
     # REWE's allergens card can sit beside the product information card, not inside
@@ -579,7 +579,10 @@ def scrape_product_details(products: list[dict], page) -> list[dict]:
             # Use the final breadcrumb item as the actual product category.
             if row.get("breadcrumb_category"):
                 crumbs = [part.strip() for part in re.split(r"\s*(?:>|›|/)\s*", row["breadcrumb_category"]) if part.strip()]
-                row["category"] = crumbs[-1] if crumbs else row["category"]
+                row["category"] = crumbs[-1] if crumbs else None
+            elif str(row.get("category") or "").strip().lower() == "bonus":
+                # "bonus" is the source listing bucket, not a meaningful product category.
+                row["category"] = None
 
             # Parse the full product description from the product header if JSON-LD/meta is generic.
             if not row.get("description"):
@@ -628,7 +631,7 @@ def export_excel(products: list[dict]) -> None:
             "availability": p.get("availability"),
             "max_order_quantity": p.get("max_order_quantity"),
             **{key: p.get(key) for key in (
-                "description", "ingredients", "nutrition", "allergens",
+                "description", "product_information", "ingredients", "nutrition", "allergens",
                 "storage_instructions", "preparation_instructions", "article_details", "contact",
                 "country_of_origin", "manufacturer", "net_quantity",
                 "product_detail_text", "detail_status", "detail_error", "detail_panels_found", "detail_panels_expected", "detail_missing_panels",
