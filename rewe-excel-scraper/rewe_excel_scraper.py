@@ -418,7 +418,8 @@ def _parse_ingredients_and_allergens(raw: str | None) -> tuple[str | None, str |
         phrase = clean(precaution.group(0))
         if phrase:
             allergen_parts.append(phrase.rstrip("). "))
-        text = text[:precaution.start()] + " " + text[precaution.end():]
+        # The precautionary statement terminates the ingredient declaration; discard any trailing packaging footnotes.
+        text = text[:precaution.start()].rstrip(" (")
 
     # REWE emphasizes allergens in uppercase inside the ingredients declaration.
     # Map only known EU allergen families; do not treat every uppercase ingredient as an allergen.
