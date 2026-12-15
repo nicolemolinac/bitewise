@@ -244,6 +244,122 @@ def scrape_catalog(postcode: str, limit: int | None, page) -> list[dict]:
     return products
 
 
+
+SECTION_LABELS = {
+    "nutrition": [r"^Nährwerte$"],
+    "ingredients": [r"^Zutaten$"],
+    "allergens": [r"^Allergene$"],
+    "storage_instructions": [r"^Hinweise$", r"^Aufbewahrung$"],
+    "article_details": [r"^Artikeldetails$"],
+    "contact": [r"^Kontakt$"],
+}
+
+
+def click_and_read_section(page, patterns: list[str]) -> str | None:
+    """Open one REWE product tab/accordion and read only its associated panel."""
+    for pattern in patterns:
+        regex = re.compile(pattern, re.I)
+        candidates = []
+        for role in ("tab", "button"):
+            try:
+                candidates.append(page.get_by_role(role, name=regex).first)
+            except Exception:
+                pass
+        try:
+            candidates.append(page.locator("summary").filter(has_text=regex).first)
+        except Exception:
+            pass
+        for locator in candidates:
+            try:
+                if not locator.count() or not locator.is_visible():
+                    continue
+                controls = locator.get_attribute("aria-controls")
+                locator.click(timeout=2500)
+                page.wait_for_timeout(250)
+                if controls:
+                    panel = page.locator("#" + controls)
+                    if panel.count() and panel.is_visible():
+                        return clean(panel.inner_text(timeout=1500))
+                # Accordion implementations often put the panel beside the trigger.
+                panel_text = locator.evaluate("""el => {
+                    const p = el.closest('[data-state], [role="tablist"], details') ||
+                              el.parentElement?.parentElement;
+                    if (!p) return '';
+                    const candidates = [...p.querySelectorAll('[role="tabpanel"], [data-state="open"], [data-state="expanded"], details[open]')];
+                    const visible = candidates.find(x => x.getClientRects().length);
+                    return visible ? visible.innerText : '';
+                }""")
+                if panel_text and len(panel_text.strip()) > 2:
+                    return clean(panel_text)
+            except Exception:
+                continue
+    return None
+
+
+def read_product_sections(page) -> dict:
+    """Read REWE's common product-page tabs, including nested ingredients/allergen cards."""
+    result = {}
+    # Top-level sections and nested mini-cards share the same page URL.
+    for field in ("nutrition", "ingredients", "allergens", "storage_instructions",
+                  "article_details", "contact"):
+        result[field] = click_and_read_section(page, SECTION_LABELS[field])
+
+    # Some REWE layouts put Zutaten and Allergene inside the combined parent tab.
+    if not result.get("ingredients") or not result.get("allergens"):
+        click_and_read_section(page, [r"^Zutaten\s*&\s*Allergene$", r"^Zutaten und Allergene$"])
+        if not result.get("ingredients"):
+            result["ingredients"] = click_and_read_section(page, [r"^Zutaten$"])
+        if not result.get("allergens"):
+            result["allergens"] = click_and_read_section(page, [r"^Allergene$"])
+
+    # Hinweise may contain multiple collapsible entries. Capture the opened panel
+    # and keep the original text as a separate field rather than mixing it into ingredients.
+    if result.get("storage_instructions"):
+        hints = result["storage_instructions"]
+        result["storage_instructions"] = hints
+        prep = re.search(r"(?:Zubereitung|Verwendung|Anwendung)\s*:?\s*(.+?)(?=(?:Aufbewahrung|Lagerung|Herkunft)\s*:|$)", hints, re.I)
+        result["preparation_instructions"] = clean(prep.group(1)) if prep else None
+    else:
+        result["preparation_instructions"] = click_and_read_section(page, [r"^Zubereitung$", r"^Verwendung$"])
+
+    # Breadcrumbs are a better source of real category than the category URL slug.
+    try:
+        result["breadcrumb_category"] = clean(page.locator(
+            'nav[aria-label*="Breadcrumb" i], nav[aria-label*="Brotkrume" i], [data-testid*="breadcrumb" i]'
+        ).first.inner_text(timeout=1000))
+    except Exception:
+        result["breadcrumb_category"] = None
+    return result
+
+
+def extract_price_signals(page) -> dict:
+    """Separate the actual shelf price from the unit-price label and promotion text."""
+    try:
+        text = page.locator("body").inner_text(timeout=4000)
+    except Exception:
+        return {}
+    # REWE displays the shelf price close to the product title; unit price is explicitly per kg/l.
+    unit_match = re.search(r"(?:1\s*(?:kg|l)\s*=\s*)?(\d+[,.]\d{2})\s*€\s*/\s*(kg|l|100\s*g|100\s*ml)", text, re.I)
+    current = None
+    title_area = text[:3500]
+    matches = list(re.finditer(r"(?<!\d)(\d+[,.]\d{2})\s*€", title_area))
+    if matches:
+        # Prefer the first price in the product header; skip an obvious unit-price expression.
+        for match in matches:
+            prefix = title_area[max(0, match.start()-30):match.start()]
+            suffix = title_area[match.end():match.end()+18]
+            if not re.search(r"/\s*$", prefix) and not re.match(r"\s*/\s*(?:kg|l)", suffix, re.I):
+                current = float(match.group(1).replace(",", "."))
+                break
+    promo = re.search(r"(?:Angebot|Im Angebot)\s+bis\s+(\d{1,2}\.\d{1,2}\.\d{4})", text, re.I)
+    unit_price = float(unit_match.group(1).replace(",", ".")) if unit_match else None
+    return {
+        "current_price_eur": current,
+        "price_per_kg_or_liter": unit_price,
+        "price_unit": unit_match.group(2).lower().replace(" ", "") if unit_match else None,
+        "promotion_end_date": promo.group(1) if promo else None,
+    }
+
 def scrape_product_details(products: list[dict], page) -> list[dict]:
     enriched = []
     for index, product in enumerate(products, start=1):
@@ -254,6 +370,9 @@ def scrape_product_details(products: list[dict], page) -> list[dict]:
             "allergens": None, "storage_instructions": None,
             "preparation_instructions": None, "country_of_origin": None,
             "manufacturer": None, "net_quantity": None,
+            "article_details": None, "contact": None, "breadcrumb_category": None,
+            "current_price_eur": None, "price_per_kg_or_liter": None,
+            "price_unit": None, "promotion_end_date": None,
             "product_detail_text": None, "detail_status": "no_url",
             "detail_error": None,
         })
@@ -269,21 +388,42 @@ def scrape_product_details(products: list[dict], page) -> list[dict]:
                 page.wait_for_load_state("networkidle", timeout=5000)
             except Exception:
                 pass
-            page.wait_for_timeout(400)
+            page.wait_for_timeout(500)
+
             html = page.content()
             details = extract_detail(html)
+            interactive = read_product_sections(page)
+            prices = extract_price_signals(page)
+
             for key, value in details.items():
                 if key == "detail_brand":
                     if not row.get("brand"):
                         row["brand"] = value
                 else:
                     row[key] = value
+
+            # Interactive REWE panels are authoritative and replace the old global-text guesses.
+            for key, value in interactive.items():
+                if value:
+                    row[key] = value
+            row.update({key: value for key, value in prices.items() if value is not None})
+
+            # Never keep the generic "bonus" slug when the product page exposes breadcrumbs.
+            if row.get("breadcrumb_category"):
+                row["category"] = row["breadcrumb_category"]
+
+            # Parse the full product description from the product header if JSON-LD/meta is generic.
+            if not row.get("description"):
+                try:
+                    row["description"] = clean(page.locator("main").inner_text(timeout=1500)[:2500])
+                except Exception:
+                    pass
+
             found = sum(bool(row.get(k)) for k in (
                 "description", "ingredients", "nutrition", "allergens",
-                "storage_instructions", "preparation_instructions",
-                "country_of_origin", "manufacturer", "net_quantity",
+                "storage_instructions", "article_details", "contact",
             ))
-            row["detail_status"] = "success" if found >= 2 else "partial"
+            row["detail_status"] = "success" if found >= 3 else "partial"
         except Exception as exc:
             row["detail_status"] = "error"
             row["detail_error"] = str(exc)[:1000]
@@ -302,8 +442,13 @@ def export_excel(products: list[dict]) -> None:
             "product_name": p.get("name_original"),
             "brand": p.get("brand"),
             "category": p.get("category"),
-            "price_eur": p.get("price"),
-            "price_per_unit": p.get("price_per_unit"),
+            "breadcrumb_category": p.get("breadcrumb_category"),
+            "catalog_price_raw": p.get("price"),
+            "catalog_price_per_package_unit": p.get("price_per_unit"),
+            "current_price_eur": p.get("current_price_eur") or p.get("price"),
+            "price_per_kg_or_liter": p.get("price_per_kg_or_liter"),
+            "price_unit": p.get("price_unit"),
+            "promotion_end_date": p.get("promotion_end_date"),
             "package_size": p.get("package_size"),
             "package_unit": p.get("package_unit"),
             "product_url": p.get("product_url"),
@@ -311,7 +456,7 @@ def export_excel(products: list[dict]) -> None:
             "availability": p.get("availability"),
             **{key: p.get(key) for key in (
                 "description", "ingredients", "nutrition", "allergens",
-                "storage_instructions", "preparation_instructions",
+                "storage_instructions", "preparation_instructions", "article_details", "contact",
                 "country_of_origin", "manufacturer", "net_quantity",
                 "product_detail_text", "detail_status", "detail_error",
             )},
@@ -320,7 +465,7 @@ def export_excel(products: list[dict]) -> None:
     category_df = (
         df.groupby("category", dropna=False)
         .agg(products=("product_id", "count"),
-             with_price=("price_eur", lambda x: int(x.notna().sum())),
+             with_price=("current_price_eur", lambda x: int(x.notna().sum())),
              with_detail=("detail_status", lambda x: int(x.isin(["success", "partial"]).sum())),
              detail_errors=("detail_status", lambda x: int((x == "error").sum())))
         .reset_index()
