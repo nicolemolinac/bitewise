@@ -241,12 +241,11 @@ def scrape_catalog(postcode: str, limit: int | None, page) -> list[dict]:
         except Exception as exc:
             print(f"[CATALOG ERROR] {category}: {str(exc)[:300]}")
         if limit:
-            # Spread a small validation sample across category URLs instead of
-            # taking every test product from the first (generic bonus) listing.
-            remaining_categories = len(REWE_CATEGORY_URLS) - category_index
+            # Test mode: take as many products as needed from the current category,
+            # prioritizing the first configured source (bonus), then stop as soon
+            # as the requested number of unique products has been collected.
             remaining_slots = max(0, limit - len(products_by_id))
-            quota = max(1, (remaining_slots + remaining_categories - 1) // remaining_categories)
-            category_rows = category_rows[:quota]
+            category_rows = category_rows[:remaining_slots]
 
         for row in category_rows:
             row["source_category"] = category
@@ -263,6 +262,8 @@ def scrape_catalog(postcode: str, limit: int | None, page) -> list[dict]:
                     if previous.get(field) in (None, "", "unknown") and value not in (None, ""):
                         previous[field] = value
         print(f"[CATALOG] Products in category: {len(category_rows)}; unique total: {len(products_by_id)}")
+        if limit and len(products_by_id) < limit and category_index == 0:
+            print("[CATALOG DEBUG] The first source category did not provide enough unique products; checking the next category only to fill the remaining test slots.")
         if limit and len(products_by_id) >= limit:
             break
     products = list(products_by_id.values())
