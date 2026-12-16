@@ -302,6 +302,42 @@ def _ensure_chrome_for_testing(playwright, endpoint):
     )
 
 
+def _launch_chrome_for_testing(playwright):
+    """Launch an isolated Chrome for Testing instance owned by Playwright.
+
+    REWE deliberately does not attach to the shared CDP endpoint used by other
+    local automation projects. Playwright controls this browser over its own
+    pipe, avoiding CDP Browser.setDownloadBehavior incompatibilities.
+    """
+    executable = _find_chrome_for_testing(playwright)
+    if not executable:
+        raise RuntimeError(
+            "Chrome for Testing was not found. Install it with "
+            "'python -m playwright install chromium' or set CHROME_FOR_TESTING_PATH."
+        )
+
+    headless_setting = os.getenv("REWE_BROWSER_HEADLESS")
+    headless = (
+        headless_setting.strip().lower() in {"1", "true", "yes"}
+        if headless_setting is not None
+        else sys.platform != "darwin" or bool(os.getenv("CI"))
+    )
+    return playwright.chromium.launch(
+        executable_path=executable,
+        headless=headless,
+        args=[
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--no-sandbox",
+            "--disable-dev-shm-usage",
+            "--disable-gpu",
+            "--disable-blink-features=AutomationControlled",
+            "--password-store=basic",
+            "--use-mock-keychain",
+        ],
+    )
+
+
 class ReweCatalogScraper:
     def __init__(self, delay=0.35, session=None, browser_enabled=None):
         self.delay = delay
@@ -723,64 +759,46 @@ class ReweCatalogScraper:
                     page.close()
                 except Exception:
                     pass
-            if browser:
+            if context:
                 try:
-                    browser.close()
+                    context.close()
                 except Exception:
                     pass
         return {"results": results, "checkout_performed": False}
 
     def _run_browser(self, upsert, postcode, urls):
-        """Scrape REWE in the already-running Chrome for Testing via CDP.
-
-        This deliberately mirrors image_resolver._open_browser: Playwright is only
-        the CDP client. It never downloads/launches its bundled Chromium and never
-        owns or terminates the shared Chrome process/profile.
-        """
+        """Scrape REWE in a dedicated Playwright-managed Chrome for Testing."""
         try:
             from playwright.sync_api import sync_playwright
         except ImportError as exc:
             raise RuntimeError("Playwright Python package is not installed") from exc
 
-        endpoint = os.getenv(
-            "BITEWISE_CHROME_CDP_URL",
-            os.getenv("REWE_CHROME_CDP_URL", "http://127.0.0.1:9222"),
-        ).rstrip("/")
-        report = self._base_report(postcode, "chrome-for-testing-cdp")
-        browser = None
+        report = self._base_report(postcode, "chrome-for-testing-playwright")
+        context = None
         page = None
 
         try:
             with sync_playwright() as pw:
-                try:
-                    browser = pw.chromium.connect_over_cdp(endpoint, timeout=15_000)
-                except Exception:
-                    # If no browser is running, start an isolated Chrome for Testing
-                    # profile, then attach over CDP. Never call chromium.launch().
-                    _ensure_chrome_for_testing(pw, endpoint)
-                    browser = pw.chromium.connect_over_cdp(endpoint, timeout=15_000)
-
-                if not browser.contexts:
-                    raise RuntimeError(
-                        f"Chrome for Testing at {endpoint} has no browser context"
-                    )
-
-                # Reuse an already-open REWE tab when possible. This preserves
-                # the user's authenticated account and saved delivery address instead
-                # of opening a fresh tab and forcing the postcode dialog.
-                context = browser.contexts[0]
-                page = next(
-                    (
-                        candidate for candidate in context.pages
-                        if urlsplit(candidate.url).hostname
-                        and urlsplit(candidate.url).hostname.lower().endswith("rewe.de")
-                    ),
-                    None,
+                profile = Path(os.getenv(
+                    "REWE_BROWSER_PROFILE",
+                    str(Path(__file__).resolve().parents[2] / "data" / "rewe-browser-profile"),
+                ))
+                profile.mkdir(parents=True, exist_ok=True)
+                executable = _find_chrome_for_testing(pw)
+                if not executable:
+                    raise RuntimeError("Chrome for Testing was not found")
+                context = pw.chromium.launch_persistent_context(
+                    user_data_dir=str(profile),
+                    executable_path=executable,
+                    headless=False,
+                    locale="de-DE",
+                    args=["--no-first-run", "--no-default-browser-check", "--no-sandbox",
+                          "--disable-dev-shm-usage", "--disable-gpu",
+                          "--disable-blink-features=AutomationControlled",
+                          "--password-store=basic", "--use-mock-keychain"],
                 )
-                owns_page = page is None
-                if page is None:
-                    page = context.new_page()
-                    self._set_delivery_location(page, postcode)
+                page = context.pages[0] if context.pages else context.new_page()
+                self._set_delivery_location(page, postcode)
 
                 for category_url in urls:
                     report["categories_processed"] += 1
@@ -810,17 +828,9 @@ class ReweCatalogScraper:
                             "category": category,
                             "error": str(exc)[:300],
                         })
-
         finally:
-            if page and locals().get("owns_page", False):
-                try:
-                    page.close()
-                except Exception:
-                    pass
             if browser:
                 try:
-                    # Closing a CDP-connected Playwright Browser disconnects the
-                    # client; it does not terminate the externally managed Chrome.
                     browser.close()
                 except Exception:
                     pass
