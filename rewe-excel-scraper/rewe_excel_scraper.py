@@ -140,6 +140,21 @@ def clean(value: Any) -> str | None:
     value = re.sub(r"\s+", " ", str(value)).strip()
     return value or None
 
+def _is_generic_rewe_description(value: str | None) -> bool:
+    """Reject site-wide SEO copy that is not a product-specific description."""
+    text = clean(value)
+    if not text:
+        return True
+    generic_patterns = (
+        r"im Online-Supermarkt",
+        r"Jetzt bei REWE bestellen",
+        r"Lieferung zum Wunschtermin",
+        r"\b7\s*[-–]\s*22\s*Uhr\b",
+        r"Gratis-Lieferung für Neukunden",
+        r"Frische garantiert",
+    )
+    return any(re.search(pattern, text, re.I) for pattern in generic_patterns)
+
 
 def walk_json(value: Any):
     if isinstance(value, dict):
@@ -209,6 +224,8 @@ def extract_detail(html: str) -> dict:
     if not description:
         meta = soup.select_one('meta[name="description"], meta[property="og:description"]')
         description = clean(meta.get("content")) if meta else None
+    if _is_generic_rewe_description(description):
+        description = None
 
     brand = structured.get("brand")
     if isinstance(brand, dict):
@@ -907,8 +924,13 @@ def scrape_product_details(products: list[dict], page) -> list[dict]:
                     r"Das Produktdesign kann von der Abbildung abweichen\.|Dein REWE Newsletter|Angebote im Markt",
                     row["product_detail_text"], maxsplit=1, flags=re.I
                 )[0].strip() or None
-            # A brand label is not a product subtitle.
-            if clean(row.get("description")) and clean(row.get("description")).casefold() == clean(row.get("brand")).casefold():
+            # A generic REWE SEO snippet or brand label is not a product subtitle.
+            description_value = clean(row.get("description"))
+            brand_value = clean(row.get("brand"))
+            if _is_generic_rewe_description(description_value) or (
+                description_value and brand_value and
+                description_value.casefold() == brand_value.casefold()
+            ):
                 row["description"] = None
                 row["product_subtitle"] = None
             # The listing already provides package size; reuse it for net quantity.
