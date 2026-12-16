@@ -19,7 +19,7 @@ cd rewe-excel-scraper
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
-python -m playwright install chromium
+python3 -m playwright install chromium
 ```
 
 The script imports the existing catalog implementation from `../backend/app/rewe/scraper.py`, so keep the `backend` folder from this repository alongside this folder.
@@ -27,13 +27,13 @@ The script imports the existing catalog implementation from `../backend/app/rewe
 Run the full catalog and product-detail scrape:
 
 ```bash
-python rewe_excel_scraper.py
+python3 rewe_excel_scraper.py
 ```
 
 Optional postcode and test limit:
 
 ```bash
-python rewe_excel_scraper.py --postcode 13353 --limit 25
+python3 rewe_excel_scraper.py --postcode 13353 --limit 25
 ```
 
 Use `--limit` only for a test. Omit it for the complete catalog.
@@ -42,7 +42,7 @@ Use `--limit` only for a test. Omit it for the complete catalog.
 
 The catalog scraper uses REWE Delivery / Lieferservice and the same browser fallback as Bitewise. If REWE requires consent or postcode selection, complete it in the visible Chrome for Testing window. The default postcode is 13353 (Wedding); change it with `--postcode` if needed.
 
-The product-detail phase uses the same visible Playwright-controlled Chrome session that you authenticate in at startup. It visits each product URL sequentially, opens the common REWE product tabs (Nährwerte, Zutaten, Allergene, Hinweise, Artikeldetails and Kontakt) and stores each panel separately. It never adds products to a basket or checks out.
+The product-detail phase uses the same visible Playwright-controlled Chrome session that you authenticate in at startup. Before extracting text, it expands visible product-page controls such as **Mehr anzeigen**, **Mehr lesen** and **Weiterlesen** (without following navigation links). It then visits each product URL sequentially, opens the recognized REWE information panels (including Produktbeschreibung, Nährwerte, Zutaten & Allergene, Inhaltsstoffe, Hinweise, Artikeldetails, Kontakt, Nachhaltigkeit and safety/warning panels) and stores each panel separately. Known variants of the warning-panel heading are mapped to the same raw warning field. Long-form product copy is retained in description_long and product_description_raw; the short text below the product title is retained separately in description / product_subtitle. It never adds products to a basket or checks out.
 
 ## Notes
 
