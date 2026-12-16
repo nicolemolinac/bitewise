@@ -397,6 +397,52 @@ def _main_text(page) -> str:
     return _strip_global_footer(value) or ""
 
 
+def _expand_rewe_show_more(page, max_clicks: int = 12) -> int:
+    """Expand product-page text hidden behind REWE's 'Mehr anzeigen' controls."""
+    labels = re.compile(
+        r"\b(?:mehr\s*(?:anzeigen|lesen)|weiterlesen|show\s*more|read\s*more)\b",
+        re.I,
+    )
+    expanded = 0
+    selectors = ("main button", 'main [role="button"]', "main summary")
+    for _ in range(max_clicks):
+        clicked = False
+        for selector in selectors:
+            try:
+                controls = page.locator(selector)
+                count = min(controls.count(), 30)
+            except Exception:
+                continue
+            for index in range(count):
+                control = controls.nth(index)
+                try:
+                    if not control.is_visible():
+                        continue
+                    label = clean(control.inner_text(timeout=500))
+                    label = label or clean(control.get_attribute("aria-label"))
+                    if not label or not labels.search(label):
+                        continue
+                    safe = control.evaluate(
+                        """el => !el.closest('a[href]') &&
+                        (el.matches('button,[role="button"],summary') ||
+                         !!el.closest('button,[role="button"],summary'))"""
+                    )
+                    if not safe:
+                        continue
+                    control.click(timeout=2000)
+                    page.wait_for_timeout(150)
+                    expanded += 1
+                    clicked = True
+                    break
+                except Exception:
+                    continue
+            if clicked:
+                break
+        if not clicked:
+            break
+    return expanded
+
+
 def _line_index(lines: list[str], pattern: str, start: int = 0) -> int:
     regex = re.compile(pattern, re.I)
     for index in range(max(0, start), len(lines)):
@@ -405,20 +451,39 @@ def _line_index(lines: list[str], pattern: str, start: int = 0) -> int:
     return -1
 
 
+REWE_TAB_ALIASES = {
+    "Gefahren- / Warnhinweise": (
+        "Gefahren- / Warnhinweise",
+        "Gefahren-/Warnhinweise",
+        "Gefahren- und Warnhinweise",
+        "Gefahrenhinweise",
+        "Warnhinweise",
+        "Sicherheitshinweise",
+    ),
+}
+
+
+def _canonical_rewe_tab_label(value: str) -> str | None:
+    normalized = re.sub(r"\s+", " ", value).strip().rstrip(":").casefold()
+    for label in REWE_TAB_LABELS:
+        aliases = REWE_TAB_ALIASES.get(label, (label,))
+        if any(normalized == re.sub(r"\s+", " ", alias).casefold() for alias in aliases):
+            return label
+    return None
+
+
 def _extract_heading_sections(text: str | None) -> dict[str, str | None]:
     """Split visible main-page text by exact REWE section headings."""
     lines = [clean(line) for line in (text or "").splitlines()]
     lines = [line for line in lines if line]
     sections = {}
     for index, line in enumerate(lines):
-        normalized = re.sub(r"\s+", " ", line).strip().rstrip(":").casefold()
-        label = next((name for name in REWE_TAB_LABELS if normalized == name.casefold()), None)
+        label = _canonical_rewe_tab_label(line)
         if not label:
             continue
         end = index + 1
         while end < len(lines):
-            candidate = lines[end].rstrip(":").casefold()
-            if any(candidate == name.casefold() for name in REWE_TAB_LABELS):
+            if _canonical_rewe_tab_label(lines[end]):
                 break
             end += 1
         sections[label] = _strip_global_footer(" ".join(lines[index + 1:end]))
@@ -521,7 +586,8 @@ def _extract_country_of_origin(article_text: str | None, hints_text: str | None 
 
 def _click_rewe_section(page, label: str):
     """Open one REWE information tab/accordion and return its visible panel text."""
-    pattern = re.compile(rf"^{re.escape(label)}$", re.I)
+    aliases = REWE_TAB_ALIASES.get(label, (label,))
+    pattern = re.compile(r"^(?:" + "|".join(re.escape(x) for x in aliases) + r")$", re.I)
     candidates = []
     # Only interactive tabs/buttons are allowed here. Never click links:
     # product pages contain navigation links (e.g. Neuheiten/productList) that
@@ -594,7 +660,7 @@ def _panel_content_is_valid(label: str, value: str | None) -> bool:
         "Kontakt": r"Kontaktname|Kontaktadresse|Abfüller|Abfüller-Adresse|GmbH|mbH|AG|KG|Postfach",
         "Inhaltsstoffe": r"Inhaltsstoffe|Tenside|Bleichmittel|Enzyme|anionische|nichtionische",
         "Nachhaltigkeit": r"Nachhaltigkeit|Siegel|Recycling|Verpackung|Umwelt",
-        "Gefahren- / Warnhinweise": r"Gefahren|Warnhinweis|Achtung|Gefahr|Sicherheitshinweis",
+        "Gefahren- / Warnhinweise": r"Gefahren|Warnhinweis|Achtung|Gefahr|Sicherheitshinweis|reizt die Augen|allergische Reaktion",
     }
     pattern = checks.get(label)
     return bool(pattern and re.search(pattern, value, re.I))
@@ -697,6 +763,9 @@ def read_product_sections(page) -> dict:
     """Open and read each recognized REWE information panel individually."""
     panel_texts = {}
     product_url_before = page.url
+    expanded_count = _expand_rewe_show_more(page)
+    if expanded_count:
+        print(f"[DETAIL] Expanded {expanded_count} REWE description/text block(s).")
     initial_main_text = _main_text(page)
     initial_sections = _extract_heading_sections(initial_main_text)
     expected_labels = set(initial_sections)
@@ -712,6 +781,7 @@ def read_product_sections(page) -> dict:
         value, opened = _click_rewe_section(page, label)
         if opened:
             expected_labels.add(label)
+            _expand_rewe_show_more(page)
         if not value:
             updated_sections = _extract_heading_sections(_main_text(page))
             value = updated_sections.get(label) or initial_value
