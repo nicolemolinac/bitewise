@@ -66,7 +66,7 @@ REWE_CATEGORY_URLS = [
 
 OUTPUT = Path(__file__).resolve().parent / "output" / "REWE_FULL_PRODUCT_CATALOG.xlsx"
 PROGRESS_DB = Path(__file__).resolve().parent / "output" / "REWE_FULL_PRODUCT_CATALOG_progress.sqlite3"
-BROWSER_PROFILE = Path(__file__).resolve().parent / ".browser_profile"
+BROWSER_PROFILE = Path(__file__).resolve().parent / ".browser_profile_clean"
 DETAIL_WORKERS_DEFAULT = 15
 os.environ["REWE_BROWSER_PROFILE"] = str(BROWSER_PROFILE)
 DETAIL_DELAY_SECONDS = 0.45
