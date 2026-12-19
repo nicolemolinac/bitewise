@@ -6,6 +6,10 @@ import os
 import re
 import sys
 import time
+import sqlite3
+import threading
+import atexit
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -64,7 +68,11 @@ REWE_CATEGORY_URLS = [
 ]
 
 OUTPUT = Path(__file__).resolve().parent / "output" / "REWE_FULL_PRODUCT_CATALOG.xlsx"
+PROGRESS_DB = Path(__file__).resolve().parent / "output" / "REWE_FULL_PRODUCT_CATALOG_progress.sqlite3"
+WORKER_STATE = Path(__file__).resolve().parent / "output" / "rewe_worker_storage_state.json"
 BROWSER_PROFILE = Path(__file__).resolve().parent / ".browser_profile"
+DETAIL_WORKERS_DEFAULT = 5
+_WORKER_LOCAL = threading.local()
 os.environ["REWE_BROWSER_PROFILE"] = str(BROWSER_PROFILE)
 DETAIL_DELAY_SECONDS = 0.45
 
@@ -366,11 +374,10 @@ def scrape_catalog(postcode: str, limit: int | None, page) -> list[dict]:
     return products
 
 
-REWE_TAB_LABELS = [
-    "Produktbeschreibung", "Nährwerte", "Zutaten & Allergene", "Inhaltsstoffe",
-    "Hinweise", "Artikeldetails", "Kontakt", "Nachhaltigkeit",
-    "Gefahren- / Warnhinweise",
-]
+# Keep only product data that is useful for the Excel analysis.
+# Descriptions, contact details, sustainability and warnings are intentionally skipped
+# to reduce page interactions and total scraping time.
+REWE_TAB_LABELS = ["Nährwerte", "Zutaten & Allergene", "Inhaltsstoffe", "Hinweise"]
 
 
 def _strip_global_footer(value: str | None) -> str | None:
@@ -617,7 +624,7 @@ def _click_rewe_section(page, label: str):
                 continue
             controls_id = locator.get_attribute("aria-controls")
             locator.click(timeout=2500)
-            page.wait_for_timeout(250)
+            page.wait_for_timeout(120)
 
             if controls_id:
                 try:
@@ -926,9 +933,10 @@ def extract_price_signals(page) -> dict:
     return result
 
 
-def scrape_product_details(products: list[dict], page) -> list[dict]:
+def scrape_product_details(products: list[dict], page, start_index: int = 1, total: int | None = None, delay: bool = True) -> list[dict]:
     enriched = []
-    for index, product in enumerate(products, start=1):
+    total = total or len(products)
+    for index, product in enumerate(products, start=start_index):
         row = dict(product)
         url = row.get("product_url")
         row.update({
@@ -948,15 +956,13 @@ def scrape_product_details(products: list[dict], page) -> list[dict]:
             enriched.append(row)
             continue
         try:
-            print(f"[DETAIL {index}/{len(products)}] {row.get('name_original', '')[:65]}")
+            print(f"[DETAIL {index}/{total}] {row.get('name_original', '')[:65]}")
             response = page.goto(url, wait_until="domcontentloaded", timeout=45000)
             if response and response.status >= 400:
                 raise RuntimeError(f"HTTP {response.status}")
-            try:
-                page.wait_for_load_state("networkidle", timeout=5000)
-            except Exception:
-                pass
-            page.wait_for_timeout(500)
+            # Do not wait for networkidle: REWE pages may keep analytics/network
+            # requests open. DOM content is enough for the product panels below.
+            page.wait_for_timeout(200)
 
             html = page.content()
             details = extract_detail(html)
@@ -1060,7 +1066,8 @@ def scrape_product_details(products: list[dict], page) -> list[dict]:
             row["detail_error"] = str(exc)[:1000]
             print(f"[DETAIL ERROR] {row['detail_error']}")
         enriched.append(row)
-        time.sleep(DETAIL_DELAY_SECONDS)
+        if delay and DETAIL_DELAY_SECONDS:
+            time.sleep(DETAIL_DELAY_SECONDS)
     return enriched
 
 
@@ -1128,31 +1135,240 @@ def export_excel(products: list[dict]) -> None:
     print(f"[EXCEL] Rows: {len(df)}")
 
 
+def _progress_connection():
+    PROGRESS_DB.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(PROGRESS_DB, timeout=30)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS products (
+            product_key TEXT PRIMARY KEY,
+            catalog_json TEXT NOT NULL,
+            detail_json TEXT,
+            status TEXT NOT NULL DEFAULT 'pending',
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS metadata (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        )
+    """)
+    conn.commit()
+    return conn
+
+
+def _meta_get(conn, key):
+    row = conn.execute("SELECT value FROM metadata WHERE key=?", (key,)).fetchone()
+    return row[0] if row else None
+
+
+def _meta_set(conn, key, value):
+    conn.execute(
+        "INSERT INTO metadata(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (key, str(value)),
+    )
+    conn.commit()
+
+
+def _product_key(product):
+    return str(product.get("external_id") or product.get("product_url") or product.get("name_original") or "").strip()
+
+
+def _save_catalog(conn, products):
+    for product in products:
+        key = _product_key(product)
+        if not key:
+            continue
+        conn.execute(
+            """INSERT INTO products(product_key,catalog_json,status)
+               VALUES(?,?, 'pending')
+               ON CONFLICT(product_key) DO UPDATE SET
+                 catalog_json=excluded.catalog_json
+               WHERE products.detail_json IS NULL""",
+            (key, json.dumps(product, ensure_ascii=False)),
+        )
+    conn.commit()
+    _meta_set(conn, "catalog_complete", "true")
+    _meta_set(conn, "catalog_count", len(products))
+
+
+def _load_products(conn):
+    rows = conn.execute(
+        "SELECT catalog_json, detail_json FROM products ORDER BY rowid"
+    ).fetchall()
+    result = []
+    for catalog_json, detail_json in rows:
+        try:
+            result.append(json.loads(detail_json or catalog_json))
+        except (TypeError, ValueError):
+            continue
+    return result
+
+
+def _save_detail(conn, product):
+    key = _product_key(product)
+    if not key:
+        return
+    status = str(product.get("detail_status") or "error")
+    conn.execute(
+        """UPDATE products
+           SET detail_json=?, status=?, updated_at=CURRENT_TIMESTAMP
+           WHERE product_key=?""",
+        (json.dumps(product, ensure_ascii=False), status, key),
+    )
+    conn.commit()
+
+
+def _pending_products(conn):
+    rows = conn.execute(
+        """SELECT product_key, catalog_json FROM products
+           WHERE status NOT IN ('success','partial','no_url')
+           ORDER BY rowid"""
+    ).fetchall()
+    pending = []
+    for key, raw in rows:
+        try:
+            pending.append(json.loads(raw))
+        except (TypeError, ValueError):
+            continue
+    return pending
+
+
+def _init_detail_worker(storage_state_path):
+    from playwright.sync_api import sync_playwright
+
+    pw = sync_playwright().start()
+    executable = _find_chrome_for_testing(pw)
+    if not executable:
+        pw.stop()
+        raise RuntimeError("Chrome for Testing was not found.")
+    browser = pw.chromium.launch(
+        executable_path=executable,
+        headless=True,
+        args=["--no-first-run", "--no-default-browser-check", "--no-sandbox",
+              "--disable-dev-shm-usage", "--disable-gpu",
+              "--disable-blink-features=AutomationControlled"],
+    )
+    context = browser.new_context(storage_state=str(storage_state_path), locale="de-DE")
+    page = context.new_page()
+    page.set_default_navigation_timeout(45000)
+    _WORKER_LOCAL.pw = pw
+    _WORKER_LOCAL.browser = browser
+    _WORKER_LOCAL.context = context
+    _WORKER_LOCAL.page = page
+    atexit.register(_close_detail_worker)
+
+
+def _close_detail_worker():
+    for name in ("context", "browser"):
+        obj = getattr(_WORKER_LOCAL, name, None)
+        if obj:
+            try:
+                obj.close()
+            except Exception:
+                pass
+    pw = getattr(_WORKER_LOCAL, "pw", None)
+    if pw:
+        try:
+            pw.stop()
+        except Exception:
+            pass
+
+
+def _detail_worker(task):
+    index, total, product = task
+    page = getattr(_WORKER_LOCAL, "page", None)
+    if page is None:
+        raise RuntimeError("Detail worker browser was not initialized.")
+    return scrape_product_details([product], page, start_index=index, total=total, delay=False)[0]
+
+
 def main():
-    parser = argparse.ArgumentParser(description="Scrape the full REWE catalog and product detail pages into Excel.")
+    parser = argparse.ArgumentParser(description="Scrape the full REWE catalog with SQLite resume and parallel product details.")
     parser.add_argument("--postcode", default="13353", help="REWE delivery postcode (default: 13353)")
     parser.add_argument("--limit", type=int, default=None, help="Limit products for a test run; omit for full catalog.")
+    parser.add_argument("--workers", type=int, default=DETAIL_WORKERS_DEFAULT, help="Parallel product-detail workers (1-10; default: 5).")
+    parser.add_argument("--reset-progress", action="store_true", help="Delete the existing progress database and start a fresh run.")
     args = parser.parse_args()
+    args.workers = max(1, min(10, args.workers))
+
+    if args.reset_progress and PROGRESS_DB.exists():
+        PROGRESS_DB.unlink()
+        for suffix in ("-wal", "-shm"):
+            sidecar = Path(str(PROGRESS_DB) + suffix)
+            if sidecar.exists():
+                sidecar.unlink()
+
+    conn = _progress_connection()
+    print(f"[PROGRESS] SQLite: {PROGRESS_DB}")
+    print(f"[WORKERS] Parallel detail workers: {args.workers}")
 
     try:
         from playwright.sync_api import sync_playwright
     except ImportError as exc:
+        conn.close()
         raise RuntimeError("Playwright is required. Install requirements and run playwright install chromium.") from exc
 
-    # One Playwright process, one persistent context and one page from login through final product.
     with sync_playwright() as pw:
         context, page = open_rewe_session(pw)
         try:
-            products = scrape_catalog(args.postcode, args.limit, page)
-            if not products:
-                raise SystemExit("No REWE products were collected. Check the logged-in delivery location.")
-            products = scrape_product_details(products, page)
-            export_excel(products)
-            counts = Counter(p.get("detail_status", "unknown") for p in products)
+            if _meta_get(conn, "catalog_complete") == "true":
+                products = _load_products(conn)
+                print(f"[RESUME] Loaded {len(products)} catalog products from SQLite; skipping catalog collection.")
+            else:
+                products = scrape_catalog(args.postcode, args.limit, page)
+                if not products:
+                    raise SystemExit("No REWE products were collected. Check the logged-in delivery location.")
+                _save_catalog(conn, products)
+                print(f"[PROGRESS] Saved {len(products)} catalog products to SQLite.")
+
+            WORKER_STATE.parent.mkdir(parents=True, exist_ok=True)
+            context.storage_state(path=str(WORKER_STATE))
+            pending = _pending_products(conn)
+            completed_before = len(products) - len(pending)
+            print(f"[RESUME] Already complete: {completed_before} | Pending: {len(pending)}")
+
+            if pending:
+                tasks = [
+                    (index, len(products), product)
+                    for index, product in enumerate(pending, start=completed_before + 1)
+                ]
+                completed_now = 0
+                with ThreadPoolExecutor(
+                    max_workers=args.workers,
+                    initializer=_init_detail_worker,
+                    initargs=(WORKER_STATE,),
+                ) as executor:
+                    futures = {executor.submit(_detail_worker, task): task for task in tasks}
+                    for future in as_completed(futures):
+                        task = futures[future]
+                        try:
+                            result = future.result()
+                        except Exception as exc:
+                            result = dict(task[2])
+                            result["detail_status"] = "error"
+                            result["detail_error"] = str(exc)[:1000]
+                            print(f"[WORKER ERROR] {result.get('name_original', '')[:65]}: {str(exc)[:250]}")
+                        _save_detail(conn, result)
+                        completed_now += 1
+                        if completed_now % 25 == 0 or completed_now == len(pending):
+                            done_total = completed_before + completed_now
+                            print(f"[PROGRESS] {done_total}/{len(products)} details saved to SQLite.")
+                        if completed_now % 100 == 0:
+                            export_excel(_load_products(conn))
+            else:
+                print("[PROGRESS] No pending product details.")
+
+            final_products = _load_products(conn)
+            export_excel(final_products)
+            counts = Counter(p.get("detail_status", "unknown") for p in final_products)
             print("[QA] Detail status:", dict(counts))
+            print(f"[DONE] Products in progress database: {len(final_products)}")
         finally:
             context.close()
-
+    conn.close()
 
 if __name__ == "__main__":
     main()
