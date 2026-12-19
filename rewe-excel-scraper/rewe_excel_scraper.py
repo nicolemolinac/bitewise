@@ -1286,7 +1286,7 @@ def main():
                 print(f"[TEST] Detail limit enabled: processing at most {len(pending)} products.")
             completed_before = len(products) - len(_pending_products(conn))
             print(f"[RESUME] Already complete: {completed_before} | Pending: {len(pending)}")
-            print(f"[TABS] Using {args.workers} tabs in ONE visible Chrome session.")
+            print("[TABS] Using one visible Chrome tab sequentially.")
 
             if pending:
                 completed_now = 0
