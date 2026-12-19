@@ -67,7 +67,7 @@ REWE_CATEGORY_URLS = [
 OUTPUT = Path(__file__).resolve().parent / "output" / "REWE_FULL_PRODUCT_CATALOG.xlsx"
 PROGRESS_DB = Path(__file__).resolve().parent / "output" / "REWE_FULL_PRODUCT_CATALOG_progress.sqlite3"
 BROWSER_PROFILE = Path(__file__).resolve().parent / ".browser_profile_clean"
-DETAIL_WORKERS_DEFAULT = 15
+DETAIL_WORKERS_DEFAULT = 10
 os.environ["REWE_BROWSER_PROFILE"] = str(BROWSER_PROFILE)
 DETAIL_DELAY_SECONDS = 0.45
 
@@ -1240,11 +1240,11 @@ def main():
     parser = argparse.ArgumentParser(description="Scrape the full REWE catalog with SQLite resume and multiple tabs in one Chrome session.")
     parser.add_argument("--postcode", default="13353", help="REWE delivery postcode (default: 13353)")
     parser.add_argument("--limit", type=int, default=None, help="Limit products for a test run; omit for full catalog.")
-    parser.add_argument("--workers", type=int, default=DETAIL_WORKERS_DEFAULT, help="Number of product tabs in the same Chrome session (1-15; default: 15).")
+    parser.add_argument("--workers", type=int, default=DETAIL_WORKERS_DEFAULT, help="Number of reusable product tabs in the same Chrome session (1-10; default: 10).")
     parser.add_argument("--login-only", action="store_true", help="Open REWE, allow manual login, then exit without scraping.")
     parser.add_argument("--reset-progress", action="store_true", help="Delete the existing progress database and start a fresh run.")
     args = parser.parse_args()
-    args.workers = max(1, min(15, args.workers))
+    args.workers = max(1, min(10, args.workers))
 
     if args.reset_progress and PROGRESS_DB.exists():
         PROGRESS_DB.unlink()
@@ -1290,9 +1290,11 @@ def main():
                 # navigation to the commit point, then extract each loaded page.
                 # Network loading overlaps across tabs without cloning cookies or
                 # launching separate/headless browsers.
-                detail_pages = [page]
-                for _ in range(args.workers - 1):
-                    detail_pages.append(context.new_page())
+                # Keep the original page as a permanent anchor so the authenticated
+                # browser session stays open. Product work happens in separate,
+                # reusable tabs that remain open between batches.
+                detail_pages = [context.new_page() for _ in range(args.workers)]
+                print(f"[TABS] Permanent anchor kept open; {len(detail_pages)} reusable work tabs created.")
                 for detail_page in detail_pages:
                     detail_page.set_default_navigation_timeout(45000)
 
@@ -1344,8 +1346,9 @@ def main():
                         if completed_now % 100 == 0:
                             export_excel(_load_products(conn))
 
-                # Close the extra tabs; the original session page remains available.
-                for detail_page in detail_pages[1:]:
+                # Close work tabs only after all pending products are processed.
+                # The original anchor page remains open until the browser context closes.
+                for detail_page in detail_pages:
                     try:
                         detail_page.close()
                     except Exception:
