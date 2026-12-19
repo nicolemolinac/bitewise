@@ -1302,28 +1302,68 @@ def main():
                 for detail_page in detail_pages:
                     detail_page.set_default_navigation_timeout(45000)
 
+                # Use Chromium DevTools Page.navigate to dispatch navigation commands
+                # without waiting for each tab to reach the commit point. This keeps
+                # the synchronous Playwright API on its owning thread while allowing
+                # the browser to load the batch of product pages concurrently.
+                cdp_sessions = [context.new_cdp_session(p) for p in detail_pages]
+
                 completed_now = 0
                 for batch_start in range(0, len(pending), len(detail_pages)):
                     batch = pending[batch_start:batch_start + len(detail_pages)]
                     batch_states = []
-                    # Start all navigations first. Each tab uses the same browser
-                    # context, cookies, postcode and logged-in session.
+                    response_handlers = []
+
+                    # Dispatch every navigation first; do not wait for one tab before
+                    # starting the next. Capture the main-document HTTP response per tab.
                     for offset, product in enumerate(batch):
                         detail_page = detail_pages[offset]
                         url = product.get("product_url")
                         if not url:
                             batch_states.append((product, detail_page, None, "no_url"))
                             continue
-                        try:
-                            response = detail_page.goto(url, wait_until="commit", timeout=45000)
-                            status = response.status if response else None
-                            batch_states.append((product, detail_page, status, None))
-                            print(f"[TAB {offset + 1}/{len(detail_pages)}] Opened: {product.get('name_original', '')[:55]} | HTTP {status or 'n/a'}")
-                        except Exception as exc:
-                            batch_states.append((product, detail_page, None, str(exc)[:1000]))
+                        main_responses = []
 
-                    # Extract data from each tab after all batch navigations have started.
-                    for offset, (product, detail_page, status, nav_error) in enumerate(batch_states):
+                        def capture_main_response(response, target_page=detail_page, target_url=url, bucket=main_responses):
+                            try:
+                                if response.request.is_navigation_request() and response.frame == target_page.main_frame:
+                                    bucket.append(response)
+                            except Exception:
+                                pass
+
+                        detail_page.on("response", capture_main_response)
+                        response_handlers.append((detail_page, capture_main_response))
+                        try:
+                            nav_result = cdp_sessions[offset].send("Page.navigate", {"url": url})
+                            if nav_result.get("errorText"):
+                                raise RuntimeError(nav_result["errorText"])
+                            batch_states.append((product, detail_page, main_responses, None))
+                            print(f"[TAB {offset + 1}/{len(detail_pages)}] Navigation dispatched: {product.get('name_original', '')[:55]}")
+                        except Exception as exc:
+                            batch_states.append((product, detail_page, main_responses, str(exc)[:1000]))
+
+                    # Only after all navigations have been dispatched, wait for the
+                    # pages to reach DOMContentLoaded and collect their HTTP statuses.
+                    ready_states = []
+                    for product, detail_page, main_responses, nav_error in batch_states:
+                        status = None
+                        if not nav_error and product.get("product_url"):
+                            try:
+                                detail_page.wait_for_load_state("domcontentloaded", timeout=45000)
+                                if main_responses:
+                                    status = main_responses[-1].status
+                            except Exception as exc:
+                                nav_error = str(exc)[:1000]
+                        ready_states.append((product, detail_page, status, nav_error))
+
+                    for detail_page, handler in response_handlers:
+                        try:
+                            detail_page.remove_listener("response", handler)
+                        except Exception:
+                            pass
+
+                    # Extract data from each loaded tab and persist each result.
+                    for offset, (product, detail_page, status, nav_error) in enumerate(ready_states):
                         index = completed_before + completed_now + 1
                         if nav_error:
                             result = dict(product)
