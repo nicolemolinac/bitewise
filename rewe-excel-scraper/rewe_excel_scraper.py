@@ -7,10 +7,6 @@ import re
 import sys
 import time
 import sqlite3
-import threading
-import atexit
-import multiprocessing
-from concurrent.futures import ProcessPoolExecutor, as_completed
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -70,10 +66,8 @@ REWE_CATEGORY_URLS = [
 
 OUTPUT = Path(__file__).resolve().parent / "output" / "REWE_FULL_PRODUCT_CATALOG.xlsx"
 PROGRESS_DB = Path(__file__).resolve().parent / "output" / "REWE_FULL_PRODUCT_CATALOG_progress.sqlite3"
-WORKER_STATE = Path(__file__).resolve().parent / "output" / "rewe_worker_storage_state.json"
 BROWSER_PROFILE = Path(__file__).resolve().parent / ".browser_profile"
 DETAIL_WORKERS_DEFAULT = 15
-_WORKER_LOCAL = threading.local()
 os.environ["REWE_BROWSER_PROFILE"] = str(BROWSER_PROFILE)
 DETAIL_DELAY_SECONDS = 0.45
 
@@ -934,7 +928,7 @@ def extract_price_signals(page) -> dict:
     return result
 
 
-def scrape_product_details(products: list[dict], page, start_index: int = 1, total: int | None = None, delay: bool = True) -> list[dict]:
+def scrape_product_details(products: list[dict], page, start_index: int = 1, total: int | None = None, delay: bool = True, already_navigated: bool = False) -> list[dict]:
     enriched = []
     total = total or len(products)
     for index, product in enumerate(products, start=start_index):
@@ -958,9 +952,14 @@ def scrape_product_details(products: list[dict], page, start_index: int = 1, tot
             continue
         try:
             print(f"[DETAIL {index}/{total}] {row.get('name_original', '')[:65]}")
-            response = page.goto(url, wait_until="domcontentloaded", timeout=45000)
-            if response and response.status >= 400:
-                raise RuntimeError(f"HTTP {response.status}")
+            if already_navigated:
+                # The main thread has already started this tab's navigation.
+                # Wait for the DOM here while other tabs have been loading.
+                page.wait_for_load_state("domcontentloaded", timeout=45000)
+            else:
+                response = page.goto(url, wait_until="domcontentloaded", timeout=45000)
+                if response and response.status >= 400:
+                    raise RuntimeError(f"HTTP {response.status}")
             # Do not wait for networkidle: REWE pages may keep analytics/network
             # requests open. DOM content is enough for the product panels below.
             page.wait_for_timeout(200)
@@ -1237,63 +1236,14 @@ def _pending_products(conn):
     return pending
 
 
-def _init_detail_worker(storage_state_path):
-    from playwright.sync_api import sync_playwright
-
-    pw = sync_playwright().start()
-    executable = _find_chrome_for_testing(pw)
-    if not executable:
-        pw.stop()
-        raise RuntimeError("Chrome for Testing was not found.")
-    browser = pw.chromium.launch(
-        executable_path=executable,
-        headless=True,
-        args=["--no-first-run", "--no-default-browser-check", "--no-sandbox",
-              "--disable-dev-shm-usage", "--disable-gpu",
-              "--disable-blink-features=AutomationControlled"],
-    )
-    context = browser.new_context(storage_state=str(storage_state_path), locale="de-DE")
-    page = context.new_page()
-    page.set_default_navigation_timeout(45000)
-    _WORKER_LOCAL.pw = pw
-    _WORKER_LOCAL.browser = browser
-    _WORKER_LOCAL.context = context
-    _WORKER_LOCAL.page = page
-    atexit.register(_close_detail_worker)
-
-
-def _close_detail_worker():
-    for name in ("context", "browser"):
-        obj = getattr(_WORKER_LOCAL, name, None)
-        if obj:
-            try:
-                obj.close()
-            except Exception:
-                pass
-    pw = getattr(_WORKER_LOCAL, "pw", None)
-    if pw:
-        try:
-            pw.stop()
-        except Exception:
-            pass
-
-
-def _detail_worker(task):
-    index, total, product = task
-    page = getattr(_WORKER_LOCAL, "page", None)
-    if page is None:
-        raise RuntimeError("Detail worker browser was not initialized.")
-    return scrape_product_details([product], page, start_index=index, total=total, delay=False)[0]
-
-
 def main():
-    parser = argparse.ArgumentParser(description="Scrape the full REWE catalog with SQLite resume and parallel product details.")
+    parser = argparse.ArgumentParser(description="Scrape the full REWE catalog with SQLite resume and multiple tabs in one Chrome session.")
     parser.add_argument("--postcode", default="13353", help="REWE delivery postcode (default: 13353)")
     parser.add_argument("--limit", type=int, default=None, help="Limit products for a test run; omit for full catalog.")
-    parser.add_argument("--workers", type=int, default=DETAIL_WORKERS_DEFAULT, help="Parallel product-detail workers (1-20; default: 15).")
+    parser.add_argument("--workers", type=int, default=DETAIL_WORKERS_DEFAULT, help="Number of product tabs in the same Chrome session (1-15; default: 15).")
     parser.add_argument("--reset-progress", action="store_true", help="Delete the existing progress database and start a fresh run.")
     args = parser.parse_args()
-    args.workers = max(1, min(20, args.workers))
+    args.workers = max(1, min(15, args.workers))
 
     if args.reset_progress and PROGRESS_DB.exists():
         PROGRESS_DB.unlink()
@@ -1325,34 +1275,63 @@ def main():
                 _save_catalog(conn, products)
                 print(f"[PROGRESS] Saved {len(products)} catalog products to SQLite.")
 
-            WORKER_STATE.parent.mkdir(parents=True, exist_ok=True)
-            context.storage_state(path=str(WORKER_STATE))
             pending = _pending_products(conn)
             completed_before = len(products) - len(pending)
             print(f"[RESUME] Already complete: {completed_before} | Pending: {len(pending)}")
+            print(f"[TABS] Using {args.workers} tabs in ONE visible Chrome session.")
 
             if pending:
-                tasks = [
-                    (index, len(products), product)
-                    for index, product in enumerate(pending, start=completed_before + 1)
-                ]
+                # Playwright's synchronous API must stay on its owning thread.
+                # We therefore open one shared-session page per worker, start each
+                # navigation to the commit point, then extract each loaded page.
+                # Network loading overlaps across tabs without cloning cookies or
+                # launching separate/headless browsers.
+                detail_pages = [page]
+                for _ in range(args.workers - 1):
+                    detail_pages.append(context.new_page())
+                for detail_page in detail_pages:
+                    detail_page.set_default_navigation_timeout(45000)
+
                 completed_now = 0
-                with ProcessPoolExecutor(
-                    max_workers=args.workers,
-                    mp_context=multiprocessing.get_context('spawn'),
-                    initializer=_init_detail_worker,
-                    initargs=(WORKER_STATE,),
-                ) as executor:
-                    futures = {executor.submit(_detail_worker, task): task for task in tasks}
-                    for future in as_completed(futures):
-                        task = futures[future]
+                for batch_start in range(0, len(pending), len(detail_pages)):
+                    batch = pending[batch_start:batch_start + len(detail_pages)]
+                    batch_states = []
+                    # Start all navigations first. Each tab uses the same browser
+                    # context, cookies, postcode and logged-in session.
+                    for offset, product in enumerate(batch):
+                        detail_page = detail_pages[offset]
+                        url = product.get("product_url")
+                        if not url:
+                            batch_states.append((product, detail_page, None, "no_url"))
+                            continue
                         try:
-                            result = future.result()
+                            response = detail_page.goto(url, wait_until="commit", timeout=45000)
+                            status = response.status if response else None
+                            batch_states.append((product, detail_page, status, None))
+                            print(f"[TAB {offset + 1}/{len(detail_pages)}] Opened: {product.get('name_original', '')[:55]} | HTTP {status or 'n/a'}")
                         except Exception as exc:
-                            result = dict(task[2])
+                            batch_states.append((product, detail_page, None, str(exc)[:1000]))
+
+                    # Extract data from each tab after all batch navigations have started.
+                    for offset, (product, detail_page, status, nav_error) in enumerate(batch_states):
+                        index = completed_before + completed_now + 1
+                        if nav_error:
+                            result = dict(product)
                             result["detail_status"] = "error"
-                            result["detail_error"] = str(exc)[:1000]
-                            print(f"[WORKER ERROR] {result.get('name_original', '')[:65]}: {str(exc)[:250]}")
+                            result["detail_error"] = nav_error
+                        elif status is not None and status >= 400:
+                            result = dict(product)
+                            result["detail_status"] = "error"
+                            result["detail_error"] = f"HTTP {status}"
+                            print(f"[DETAIL ERROR] {result.get('name_original', '')[:65]}: HTTP {status}")
+                        elif not product.get("product_url"):
+                            result = scrape_product_details([product], detail_page, start_index=index, total=len(products), delay=False)[0]
+                        else:
+                            result = scrape_product_details(
+                                [product], detail_page, start_index=index, total=len(products),
+                                delay=False, already_navigated=True
+                            )[0]
+
                         _save_detail(conn, result)
                         completed_now += 1
                         if completed_now % 25 == 0 or completed_now == len(pending):
@@ -1360,6 +1339,13 @@ def main():
                             print(f"[PROGRESS] {done_total}/{len(products)} details saved to SQLite.")
                         if completed_now % 100 == 0:
                             export_excel(_load_products(conn))
+
+                # Close the extra tabs; the original session page remains available.
+                for detail_page in detail_pages[1:]:
+                    try:
+                        detail_page.close()
+                    except Exception:
+                        pass
             else:
                 print("[PROGRESS] No pending product details.")
 
