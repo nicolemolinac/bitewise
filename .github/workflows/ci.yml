@@ -25,6 +25,9 @@ jobs:
       - name: Install Chromium for REWE browser fallback
         run: python -m playwright install --with-deps chromium
       - run: python -m compileall app
+      - name: Compile standalone REWE Excel scraper
+        working-directory: .
+        run: python -m py_compile rewe-excel-scraper/rewe_excel_scraper.py
       - name: Import API and verify critical routes
         run: |
           python - <<'PY'
