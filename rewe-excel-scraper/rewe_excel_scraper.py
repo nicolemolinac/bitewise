@@ -1226,7 +1226,7 @@ def _save_detail(conn, product):
 def _pending_products(conn):
     rows = conn.execute(
         """SELECT product_key, catalog_json FROM products
-           WHERE status NOT IN ('success','no_url')
+           WHERE status NOT IN ('success','partial','no_url')
            ORDER BY rowid"""
     ).fetchall()
     pending = []
@@ -1279,6 +1279,12 @@ def main():
                     raise SystemExit("No REWE products were collected. Check the logged-in delivery location.")
                 _save_catalog(conn, products)
                 print(f"[PROGRESS] Saved {len(products)} catalog products to SQLite.")
+
+            # Retry products marked partial by the previous parallel-navigation run once.
+            if _meta_get(conn, "sequential_partial_retry_done") != "true":
+                conn.execute("UPDATE products SET status='pending' WHERE status='partial'")
+                conn.commit()
+                _meta_set(conn, "sequential_partial_retry_done", "true")
 
             pending = _pending_products(conn)
             if args.max_details is not None:
