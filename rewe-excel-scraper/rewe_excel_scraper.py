@@ -1241,6 +1241,7 @@ def main():
     parser.add_argument("--postcode", default="13353", help="REWE delivery postcode (default: 13353)")
     parser.add_argument("--limit", type=int, default=None, help="Limit products for a test run; omit for full catalog.")
     parser.add_argument("--workers", type=int, default=DETAIL_WORKERS_DEFAULT, help="Number of product tabs in the same Chrome session (1-15; default: 15).")
+    parser.add_argument("--login-only", action="store_true", help="Open REWE, allow manual login, then exit without scraping.")
     parser.add_argument("--reset-progress", action="store_true", help="Delete the existing progress database and start a fresh run.")
     args = parser.parse_args()
     args.workers = max(1, min(15, args.workers))
@@ -1265,6 +1266,9 @@ def main():
     with sync_playwright() as pw:
         context, page = open_rewe_session(pw)
         try:
+            if args.login_only:
+                print("[LOGIN ONLY] Login test finished. No catalog or product scraping was started.")
+                return
             if _meta_get(conn, "catalog_complete") == "true":
                 products = _load_products(conn)
                 print(f"[RESUME] Loaded {len(products)} catalog products from SQLite; skipping catalog collection.")
