@@ -72,7 +72,7 @@ OUTPUT = Path(__file__).resolve().parent / "output" / "REWE_FULL_PRODUCT_CATALOG
 PROGRESS_DB = Path(__file__).resolve().parent / "output" / "REWE_FULL_PRODUCT_CATALOG_progress.sqlite3"
 WORKER_STATE = Path(__file__).resolve().parent / "output" / "rewe_worker_storage_state.json"
 BROWSER_PROFILE = Path(__file__).resolve().parent / ".browser_profile"
-DETAIL_WORKERS_DEFAULT = 5
+DETAIL_WORKERS_DEFAULT = 15
 _WORKER_LOCAL = threading.local()
 os.environ["REWE_BROWSER_PROFILE"] = str(BROWSER_PROFILE)
 DETAIL_DELAY_SECONDS = 0.45
@@ -1290,10 +1290,10 @@ def main():
     parser = argparse.ArgumentParser(description="Scrape the full REWE catalog with SQLite resume and parallel product details.")
     parser.add_argument("--postcode", default="13353", help="REWE delivery postcode (default: 13353)")
     parser.add_argument("--limit", type=int, default=None, help="Limit products for a test run; omit for full catalog.")
-    parser.add_argument("--workers", type=int, default=DETAIL_WORKERS_DEFAULT, help="Parallel product-detail workers (1-10; default: 5).")
+    parser.add_argument("--workers", type=int, default=DETAIL_WORKERS_DEFAULT, help="Parallel product-detail workers (1-20; default: 15).")
     parser.add_argument("--reset-progress", action="store_true", help="Delete the existing progress database and start a fresh run.")
     args = parser.parse_args()
-    args.workers = max(1, min(10, args.workers))
+    args.workers = max(1, min(20, args.workers))
 
     if args.reset_progress and PROGRESS_DB.exists():
         PROGRESS_DB.unlink()
