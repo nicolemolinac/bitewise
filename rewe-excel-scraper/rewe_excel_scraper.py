@@ -960,9 +960,11 @@ def scrape_product_details(products: list[dict], page, start_index: int = 1, tot
                 response = page.goto(url, wait_until="domcontentloaded", timeout=45000)
                 if response and response.status >= 400:
                     raise RuntimeError(f"HTTP {response.status}")
-            # Do not wait for networkidle: REWE pages may keep analytics/network
-            # requests open. DOM content is enough for the product panels below.
-            page.wait_for_timeout(200)
+            try:
+                page.wait_for_load_state("networkidle", timeout=5000)
+            except Exception:
+                pass
+            page.wait_for_timeout(500)
 
             html = page.content()
             details = extract_detail(html)
