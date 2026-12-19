@@ -278,11 +278,10 @@ def open_rewe_session(pw):
               "--password-store=basic", "--use-mock-keychain"],
     )
     page = context.pages[0] if context.pages else context.new_page()
-    page.goto("https://www.rewe.de/account/login", wait_until="domcontentloaded", timeout=60000)
-    print("\\n[LOGIN] Se abrió el login de REWE en Chrome.")
-    print("[LOGIN] Completa manualmente la verificación de seguridad si aparece y entra en tu cuenta.")
+    page.goto("https://www.rewe.de/", wait_until="domcontentloaded", timeout=60000)
+    print("\\n[LOGIN] Inicia sesión en REWE y completa cualquier código de verificación.")
     print("[LOGIN] Configura/confirmar dirección y código postal si REWE lo solicita.")
-    input("[LOGIN] Cuando veas tu cuenta iniciada en Chrome, vuelve aquí y pulsa ENTER para empezar el scraping: ")
+    input("[LOGIN] Cuando tu cuenta esté iniciada, vuelve aquí y pulsa ENTER: ")
     print("[LOGIN] Continuamos usando ESTA MISMA ventana y sesión. No se cerrará entre etapas.")
     return context, page
 
