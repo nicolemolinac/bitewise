@@ -9,7 +9,8 @@ import time
 import sqlite3
 import threading
 import atexit
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import multiprocessing
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -1336,8 +1337,9 @@ def main():
                     for index, product in enumerate(pending, start=completed_before + 1)
                 ]
                 completed_now = 0
-                with ThreadPoolExecutor(
+                with ProcessPoolExecutor(
                     max_workers=args.workers,
+                    mp_context=multiprocessing.get_context('spawn'),
                     initializer=_init_detail_worker,
                     initargs=(WORKER_STATE,),
                 ) as executor:
