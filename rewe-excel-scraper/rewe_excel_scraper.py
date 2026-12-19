@@ -1349,7 +1349,12 @@ def main():
                         status = None
                         if not nav_error and product.get("product_url"):
                             try:
-                                detail_page.wait_for_load_state("domcontentloaded", timeout=45000)
+                                target_path = urlsplit(product["product_url"]).path.rstrip("/")
+                                detail_page.wait_for_url(
+                                    lambda current_url: urlsplit(current_url).path.rstrip("/") == target_path,
+                                    wait_until="domcontentloaded",
+                                    timeout=45000,
+                                )
                                 if main_responses:
                                     status = main_responses[-1].status
                             except Exception as exc:
