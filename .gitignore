@@ -22,3 +22,10 @@ backend/data/rewe_storage_state.json
 .env
 .env.*
 !.env.example
+
+# Standalone REWE scraper runtime data (local progress, exports and authenticated browser state)
+rewe-excel-scraper/.venv/
+rewe-excel-scraper/.browser_profile/
+rewe-excel-scraper/output/*.sqlite3*
+rewe-excel-scraper/output/*.xlsx
+rewe-excel-scraper/output/*storage_state*.json

@@ -22,9 +22,12 @@ jobs:
           python-version: '3.12'
       - run: python -m pip install --upgrade pip
       - run: pip install -r requirements.txt
+      - run: python -m compileall app
+      - name: Compile standalone REWE Excel scraper
+        working-directory: .
+        run: python -m py_compile rewe-excel-scraper/rewe_excel_scraper.py
       - name: Install Chromium for REWE browser fallback
         run: python -m playwright install --with-deps chromium
-      - run: python -m compileall app
       - name: Import API and verify critical routes
         run: |
           python - <<'PY'
