@@ -1241,6 +1241,7 @@ def main():
     parser.add_argument("--postcode", default="13353", help="REWE delivery postcode (default: 13353)")
     parser.add_argument("--limit", type=int, default=None, help="Limit products for a test run; omit for full catalog.")
     parser.add_argument("--workers", type=int, default=DETAIL_WORKERS_DEFAULT, help="Number of reusable product tabs in the same Chrome session (1-10; default: 10).")
+    parser.add_argument("--max-details", type=int, default=None, help="Process at most this many pending details; useful for a small safe test.")
     parser.add_argument("--login-only", action="store_true", help="Open REWE, allow manual login, then exit without scraping.")
     parser.add_argument("--reset-progress", action="store_true", help="Delete the existing progress database and start a fresh run.")
     args = parser.parse_args()
@@ -1280,7 +1281,10 @@ def main():
                 print(f"[PROGRESS] Saved {len(products)} catalog products to SQLite.")
 
             pending = _pending_products(conn)
-            completed_before = len(products) - len(pending)
+            if args.max_details is not None:
+                pending = pending[:max(0, args.max_details)]
+                print(f"[TEST] Detail limit enabled: processing at most {len(pending)} products.")
+            completed_before = len(products) - len(_pending_products(conn))
             print(f"[RESUME] Already complete: {completed_before} | Pending: {len(pending)}")
             print(f"[TABS] Using {args.workers} tabs in ONE visible Chrome session.")
 
