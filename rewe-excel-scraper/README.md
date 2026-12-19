@@ -24,25 +24,33 @@ python3 -m playwright install chromium
 
 The script imports the existing catalog implementation from `../backend/app/rewe/scraper.py`, so keep the `backend` folder from this repository alongside this folder.
 
-Run the full catalog and product-detail scrape:
+Run the full catalog and product-detail scrape (5 parallel detail workers by default):
 
 ```bash
 python3 rewe_excel_scraper.py
 ```
 
-Optional postcode and test limit:
+Optional postcode, test limit and worker count:
 
 ```bash
-python3 rewe_excel_scraper.py --postcode 13353 --limit 25
+python3 rewe_excel_scraper.py --postcode 13353 --limit 25 --workers 5
 ```
 
-Use `--limit` only for a test. Omit it for the complete catalog.
+The detail phase supports 1–10 parallel workers. Start with 5; increase to 10 with `--workers 10` if the Mac remains responsive. Use `--limit` only for a test. Omit it for the complete catalog.
+
+## Resume and progress
+
+- The standalone scraper stores the full catalog and each completed product detail in `output/REWE_FULL_PRODUCT_CATALOG_progress.sqlite3`.
+- Every product is committed to SQLite as soon as its detail extraction finishes. The Excel workbook is refreshed every 100 completed products and once again at the end.
+- If the run is interrupted, run the same command again. It reuses the saved catalog, skips successful/partial products and retries products that previously failed.
+- The SQLite progress database is local and should not be deleted until the full export is complete.
+- To intentionally discard progress and start a completely new run, use `--reset-progress`.
 
 ## Browser / delivery session
 
 The catalog scraper uses REWE Delivery / Lieferservice and the same browser fallback as Bitewise. If REWE requires consent or postcode selection, complete it in the visible Chrome for Testing window. The default postcode is 13353 (Wedding); change it with `--postcode` if needed.
 
-The product-detail phase uses the same visible Playwright-controlled Chrome session that you authenticate in at startup. Before extracting text, it expands visible product-page controls such as **Mehr anzeigen**, **Mehr lesen** and **Weiterlesen** (without following navigation links). It then visits each product URL sequentially, opens the recognized REWE information panels (including Produktbeschreibung, Nährwerte, Zutaten & Allergene, Inhaltsstoffe, Hinweise, Artikeldetails, Kontakt, Nachhaltigkeit and safety/warning panels) and stores each panel separately. Known variants of the warning-panel heading are mapped to the same raw warning field. Long-form product copy is retained in description_long and product_description_raw; the short text below the product title is retained separately in description / product_subtitle. It never adds products to a basket or checks out.
+After you authenticate in the visible Chrome for Testing window, the scraper saves the browser session state and starts isolated headless Playwright workers that reuse that session. Each worker processes a different product in parallel. To reduce unnecessary page interactions, the detail phase focuses on nutrition, ingredients/allergens, Inhaltsstoffe and usage/storage hints; product descriptions, contact details, sustainability and warnings are intentionally skipped. It never adds products to a basket or checks out.
 
 ## Notes
 
@@ -51,4 +59,4 @@ The product-detail phase uses the same visible Playwright-controlled Chrome sess
 - The actual selling price, displayed unit price (€/kg or €/l) and promotion end date are separate columns. The category is taken from the product-page breadcrumb when available.
 - A test run with `--limit 25` is recommended before the full catalog.
 - A failed product page does not remove that product from the workbook.
-- Be considerate of REWE's service: requests are sequential and delayed. The scraper is intended for personal research/export, not high-frequency crawling.
+- Parallelism is configurable because too many simultaneous REWE requests can trigger throttling or increase failures. Increase workers gradually and keep the scraper for personal research/export, not high-frequency crawling.
